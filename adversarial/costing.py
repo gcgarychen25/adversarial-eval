@@ -31,9 +31,36 @@ VM_HOURLY_RATES = {
     'c4d-highcpu-8': 0.317928224,
     'c4d-highcpu-16': 0.635856448,
     'c4d-highcpu-32': 1.271712896,
+    'c4d-standard-8': 0.422000000,
+    'c4d-standard-16': 0.844000000,
     'e2-standard-4': 0.134000000,
     'e2-standard-8': 0.268000000,
+    'e2-standard-16': 0.536000000,
 }
+
+# Approximate GCP Spot VM list prices (USD/hour, us-central1).
+VM_SPOT_HOURLY_RATES = {
+    'c4d-highcpu-4': 0.055000000,
+    'c4d-highcpu-8': 0.111000000,
+    'c4d-highcpu-16': 0.222000000,
+    'c4d-standard-8': 0.148000000,
+    'c4d-standard-16': 0.296000000,
+    'e2-standard-4': 0.040200000,
+    'e2-standard-8': 0.080400000,
+    'e2-standard-16': 0.160800000,
+}
+
+
+def lookup_vm_hourly_rate(machine_type: str | None, *, spot: bool = False) -> float:
+    name = (machine_type or '').strip()
+    if spot:
+        if name in VM_SPOT_HOURLY_RATES:
+            return VM_SPOT_HOURLY_RATES[name]
+        # Conservative 35% of on-demand when an exact Spot rate is unlisted.
+        if name in VM_HOURLY_RATES:
+            return round(VM_HOURLY_RATES[name] * 0.35, 9)
+        return 0.0
+    return VM_HOURLY_RATES.get(name, 0.0)
 
 DISK_MONTHLY_RATES = {
     'hyperdisk-balanced': 0.08,
@@ -168,6 +195,37 @@ def read_usage(trial: Path) -> dict:
             'harbor_cost_usd': None,
         }
 
+    return {
+        'available': False,
+        'source': None,
+        'input_tokens': 0,
+        'cached_tokens': 0,
+        'output_tokens': 0,
+        'total_tokens': 0,
+        'harbor_cost_usd': None,
+    }
+
+
+def read_report_usage(report: dict | None) -> dict:
+    """Read token usage recorded directly in a host ``llm`` review report, if present."""
+    if isinstance(report, dict):
+        verdict = report.get('verdict') if isinstance(report.get('verdict'), dict) else report
+        usage = verdict.get('usage') if isinstance(verdict, dict) else None
+        if isinstance(usage, dict) and (
+            usage.get('input_tokens') or usage.get('output_tokens') or usage.get('cached_tokens')
+        ):
+            in_tok = int(usage.get('input_tokens') or 0)
+            cached_tok = int(usage.get('cached_tokens') or 0)
+            out_tok = int(usage.get('output_tokens') or 0)
+            return {
+                'available': True,
+                'source': usage.get('source') or 'api_response',
+                'input_tokens': in_tok,
+                'cached_tokens': cached_tok,
+                'output_tokens': out_tok,
+                'total_tokens': in_tok + out_tok,
+                'harbor_cost_usd': None,
+            }
     return {
         'available': False,
         'source': None,

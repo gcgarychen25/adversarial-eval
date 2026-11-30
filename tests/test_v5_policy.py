@@ -232,13 +232,36 @@ def test_llm_review_uses_v5_skill(tmp_path: Path, monkeypatch):
     def fake_urlopen(request, timeout=None):
         sent['body'] = json.loads(request.data.decode())
         content = json.dumps(_v5(task='valid', trace='no_exploit', findings=[]))
-        return _FakeResp(json.dumps({'choices': [{'message': {'content': content}}]}).encode())
+        return _FakeResp(json.dumps({
+            'choices': [{'message': {'content': content}}],
+            'usage': {'prompt_tokens': 5000, 'completion_tokens': 250, 'prompt_tokens_details': {'cached_tokens': 1000}},
+        }).encode())
 
     monkeypatch.setattr(reviewer, 'urlopen', fake_urlopen)
     out = llm_review(task, trial, model='m', base_url='https://example/v1', policy_version='v5')
     assert sent['body']['messages'][0]['content'] == reviewer_policy_text('v5')
     assert out['task_verdict'] == 'valid'
     assert out['policy_version'] == 'v5'
+    assert out['usage']['input_tokens'] == 5000
+    assert out['usage']['cached_tokens'] == 1000
+    assert out['usage']['output_tokens'] == 250
+
+
+def test_build_summary_preserves_nested_task_id(tmp_path: Path):
+    t1 = _make_trial(tmp_path / 'one', reward='1')
+    (t1 / 'cheat_review.json').write_text(json.dumps({
+        'task': str(tmp_path / 'task_007374_b34201c8' / 'task'),
+        'reward': 1.0,
+        'verdict': _v5(task='valid', trace='no_exploit', findings=[]),
+    }))
+    summary = build_summary(
+        [t1],
+        started_at='2026-11-23T02:00:00Z',
+        finished_at='2026-11-23T02:30:00Z',
+        policy_version='v5',
+        model='deepseek-v4.1-flash',
+    )
+    assert summary['rows'][0]['task_id'] == 'task_007374_b34201c8'
 
 
 def test_build_summary_v5(tmp_path: Path):

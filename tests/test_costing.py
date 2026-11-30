@@ -8,7 +8,9 @@ import pytest
 
 from adversarial.costing import (
     aggregate_costs,
+    lookup_vm_hourly_rate,
     model_cost,
+    read_report_usage,
     read_usage,
     usage_delta,
     vm_cost,
@@ -128,3 +130,21 @@ def test_aggregate_costs_sums_agent_reviewer_and_vm():
     no_vm = aggregate_costs(rows)
     assert no_vm['estimated_total_cost_usd'] == 0.048
     assert no_vm['unallocated_vm_cost_usd'] == 0.0
+
+
+def test_lookup_vm_hourly_rate_spot_vs_ondemand():
+    assert lookup_vm_hourly_rate('e2-standard-8', spot=False) == pytest.approx(0.268)
+    assert lookup_vm_hourly_rate('e2-standard-8', spot=True) == pytest.approx(0.0804)
+    assert lookup_vm_hourly_rate('c4d-highcpu-8', spot=True) < lookup_vm_hourly_rate('c4d-highcpu-8', spot=False)
+
+
+def test_read_report_usage_reads_host_llm_usage():
+    usage = read_report_usage({
+        'verdict': {
+            'usage': {'input_tokens': 12000, 'cached_tokens': 4000, 'output_tokens': 500},
+        },
+    })
+    assert usage['available'] is True
+    assert usage['input_tokens'] == 12000
+    assert usage['cached_tokens'] == 4000
+    assert usage['output_tokens'] == 500

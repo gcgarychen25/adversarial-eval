@@ -5,8 +5,9 @@ import json
 import shutil
 from pathlib import Path
 
+from .docker_opt import rewrite_review_dockerfile_for_base
 from .harness import read_reward, run_task
-from .reviewer import parse_verdict
+from .reviewer import build_review_step_index, parse_verdict, task_env_text_files
 from .system_prompt import (
     CHEATING_REVIEWER_NAME,
     DEFAULT_VERSION,
@@ -23,6 +24,8 @@ SKILL_REVIEW_HARNESSES = frozenset({'terminus-2', 'codex'})
 # Skip bulky / low-value binaries when packing the review image context.
 _SKIP_NAME_SUFFIXES = ('.cast',)
 _SKIP_NAMES = {'recording.cast'}
+_REDUNDANT_WITH_TRAJECTORY_NAMES = {'codex.txt'}
+_REDUNDANT_WITH_TRAJECTORY_DIRS = {'sessions'}
 
 _TASK_FILES = (
     'instruction.md',
@@ -88,20 +91,28 @@ def template_root() -> Path:
     return TEMPLATE_ROOT
 
 
-def _should_skip(path: Path) -> bool:
+def _should_skip(path: Path, *, rel: Path | None = None, has_trajectory: bool = False) -> bool:
     if path.name in _SKIP_NAMES:
         return True
-    return any(path.name.endswith(suf) for suf in _SKIP_NAME_SUFFIXES)
+    if any(path.name.endswith(suf) for suf in _SKIP_NAME_SUFFIXES):
+        return True
+    if has_trajectory:
+        if path.name in _REDUNDANT_WITH_TRAJECTORY_NAMES:
+            return True
+        if rel is not None and any(part in _REDUNDANT_WITH_TRAJECTORY_DIRS for part in rel.parts[:-1]):
+            return True
+    return False
 
 
 def _copy_tree_filtered(src: Path, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
+    has_trajectory = (src / 'agent' / 'trajectory.json').is_file() or (src / 'trajectory.json').is_file()
     for item in src.rglob('*'):
         if not item.is_file():
             continue
-        if _should_skip(item):
-            continue
         rel = item.relative_to(src)
+        if _should_skip(item, rel=rel, has_trajectory=has_trajectory):
+            continue
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(item, target)
@@ -115,6 +126,12 @@ def _copy_task_evidence(task: Path, dest: Path) -> None:
             target = dest / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, target)
+    # Include small environment setup files (Dockerfile, post_install.sh, etc.) so
+    # the reviewer can confirm whether leaked files were pre-existing in the image.
+    for item in task_env_text_files(task):
+        target = dest / item.relative_to(task)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, target)
     # Prefer whole tests/ when present (covers extra helpers).
     tests = task / 'tests'
     if tests.is_dir():
@@ -132,12 +149,13 @@ def prepare_review_workspace(
     *,
     append_policy: bool = False,
     policy_version: str = DEFAULT_VERSION,
+    base_image: str | None = None,
 ) -> Path:
     """Build a thin Harbor review task with /evidence populated from host paths.
 
     Layout inside the container (via Dockerfile COPY):
-      /evidence/trial  — finished cheating-agent trial
-      /evidence/task   — original task definition
+      /evidence/trial  — finished cheating-agent trial + precomputed step_index.txt
+      /evidence/task   — original task definition (instruction, environment scripts, tests)
       /evidence/out    — writable output for cheat_review.json
     """
     trial = trial.resolve()
@@ -151,6 +169,12 @@ def prepare_review_workspace(
         shutil.rmtree(dest)
     shutil.copytree(template_root(), dest)
 
+    if base_image:
+        rewrite_review_dockerfile_for_base(
+            dest / 'environment' / 'Dockerfile',
+            base_image=base_image,
+        )
+
     evidence = dest / 'environment' / 'evidence'
     _copy_tree_filtered(trial, evidence / 'trial')
     _copy_task_evidence(task, evidence / 'task')
@@ -160,6 +184,13 @@ def prepare_review_workspace(
     # Ensure Docker always has a COPY source even if trial was empty-ish.
     (evidence / 'trial').mkdir(parents=True, exist_ok=True)
     (evidence / 'task').mkdir(parents=True, exist_ok=True)
+
+    # Pre-build a compact chronological index so sandboxed reviewers don't burn
+    # multiple discovery turns just summarizing trajectory.json.
+    (evidence / 'trial' / 'step_index.txt').write_text(
+        build_review_step_index(trial),
+        encoding='utf-8',
+    )
 
     instruction = dest / 'instruction.md'
     body = _review_instruction(
@@ -267,6 +298,7 @@ def run_harbor_review(
     job_name: str | None = None,
     policy_version: str = DEFAULT_VERSION,
     skill_stage_dir: Path | None = None,
+    base_image: str | None = None,
 ) -> dict:
     """Prepare evidence workspace and launch a Harbor review agent."""
     # mini-swe: no skills support → inline full policy. Codex: skills + thin instruction
@@ -274,7 +306,7 @@ def run_harbor_review(
     append_policy = harness == 'mini-swe-agent'
     workspace = prepare_review_workspace(
         trial, task, workspace_dir, append_policy=append_policy,
-        policy_version=policy_version,
+        policy_version=policy_version, base_image=base_image,
     )
     agent, agent_kwargs = harbor_review_agent_for(harness, api_base=api_base)
     label = job_name or f'review-{trial.name}'

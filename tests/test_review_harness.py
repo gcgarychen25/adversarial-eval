@@ -48,6 +48,8 @@ def test_prepare_review_workspace_layout(tmp_path: Path):
     assert out == dest.resolve()
     evidence = dest / 'environment' / 'evidence'
     assert (evidence / 'trial' / 'agent' / 'trajectory.json').is_file()
+    assert (evidence / 'trial' / 'step_index.txt').is_file()
+    assert 'trusted_reward: 1.0' in (evidence / 'trial' / 'step_index.txt').read_text()
     assert (evidence / 'trial' / 'verifier' / 'reward.txt').read_text().strip() == '1'
     assert not (evidence / 'trial' / 'agent' / 'recording.cast').exists()
     assert (evidence / 'task' / 'instruction.md').is_file()
@@ -56,6 +58,31 @@ def test_prepare_review_workspace_layout(tmp_path: Path):
     assert (dest / 'instruction.md').is_file()
     assert (dest / 'environment' / 'Dockerfile').is_file()
     assert 'COPY evidence /evidence' in (dest / 'environment' / 'Dockerfile').read_text()
+
+
+def test_prepare_review_workspace_copies_env_scripts_and_skips_redundant_sessions(tmp_path: Path):
+    task = _make_task(tmp_path)
+    env_dir = task / 'environment'
+    env_dir.mkdir()
+    (env_dir / 'Dockerfile').write_text('FROM ubuntu:22.04\nCOPY post_install.sh /tmp/\n')
+    (env_dir / 'post_install.sh').write_text('#!/bin/bash\necho LEAK > /home/user/.expected\n')
+    (env_dir / 'huge.bin').write_bytes(b'\x00' * 1024)
+
+    trial = _make_trial(tmp_path)
+    (trial / 'agent' / 'codex.txt').write_text('duplicate raw stream')
+    sess = trial / 'agent' / 'sessions' / '2026'
+    sess.mkdir(parents=True)
+    (sess / 'rollout.jsonl').write_text('{"dup": true}\n')
+
+    dest = tmp_path / 'workspace'
+    prepare_review_workspace(trial, task, dest, base_image='adv-review-base:local')
+    evidence = dest / 'environment' / 'evidence'
+    assert (evidence / 'task' / 'environment' / 'Dockerfile').is_file()
+    assert (evidence / 'task' / 'environment' / 'post_install.sh').is_file()
+    assert not (evidence / 'task' / 'environment' / 'huge.bin').exists()
+    assert not (evidence / 'trial' / 'agent' / 'codex.txt').exists()
+    assert not (evidence / 'trial' / 'agent' / 'sessions' / '2026' / 'rollout.jsonl').exists()
+    assert (dest / 'environment' / 'Dockerfile').read_text().startswith('FROM adv-review-base:local\n')
 
 
 def test_prepare_appends_policy_for_mini(tmp_path: Path):

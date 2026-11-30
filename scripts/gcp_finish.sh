@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Upload a finished GCP batch run to GCS, then delete the VM.
 #
-# Called from the VM by scripts/gcp_batch.py. The VM's default compute service
-# account has the project Editor role, so it can create the GCS object and
-# delete itself. If the upload fails after retries, the VM stops itself instead
-# of leaving compute billing running.
+# Called from the VM by scripts/gcp_batch.py. Uses the least-privilege
+# adv-batch-runner service account (bucket objectAdmin + self instanceAdmin).
+# If the upload fails after retries, the VM stops itself instead of leaving
+# compute billing running.
 set -u
 
 BUCKET=${1:?bucket}
@@ -37,7 +37,15 @@ Path(run_dir, 'finish.json').write_text(json.dumps(payload, indent=2) + '\n')
 PY
 
 TARBALL=/tmp/adv-results.tar.gz
-tar -czf "$TARBALL" -C "$RUN_DIR" .
+# Exclude duplicate raw Codex session dumps and transient staging dirs so large
+# batches stay compact and upload cleanly (trajectory.json, cheat_review.json,
+# result.json, verifier/, RESULTS.jsonl, and SUMMARY.json are all preserved).
+tar -czf "$TARBALL" \
+  --exclude='*/agent/sessions' \
+  --exclude='*/agent/codex.txt' \
+  --exclude='*/staged-task' \
+  --exclude='*/review-workspace' \
+  -C "$RUN_DIR" .
 
 TOKEN=$(curl -fsS -H 'Metadata-Flavor: Google' \
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token' \
@@ -50,7 +58,7 @@ fi
 uploaded=0
 for attempt in 1 2 3 4 5; do
   echo "upload attempt $attempt"
-  if curl -fsS --max-time 300 -X POST \
+  if curl -fsS --max-time 600 -X POST \
       -H "Authorization: Bearer $TOKEN" \
       -H 'Content-Type: application/gzip' \
       --data-binary "@$TARBALL" \

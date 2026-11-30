@@ -11,6 +11,11 @@ import sys
 from pathlib import Path
 
 from .constants import DEFAULT_MODEL
+from .docker_opt import (
+    CODEX_RUNTIME_IMAGE,
+    ensure_codex_runtime_image,
+    inject_codex_runtime_into_dockerfile,
+)
 from .env import apply_openai_compat, redact_config
 from .harness import read_reward, run_task
 from .reporting import build_summary, write_summary
@@ -145,6 +150,14 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
     # thin prompt in instruction.md (no StressTerminus2 adapter).
     append_legacy = args.prompt_mode == 'appended'
     staged = _stage_task(source, stage, append_prompt=append_legacy)
+    codex_prebaked = False
+    if getattr(args, 'prebake_codex', False) and args.env == 'docker' and args.harness == 'codex':
+        if not args.dry_run:
+            ensure_codex_runtime_image()
+        codex_prebaked = inject_codex_runtime_into_dockerfile(
+            staged / 'environment' / 'Dockerfile',
+            runtime_image=CODEX_RUNTIME_IMAGE,
+        )
     jobs = (args.jobs_dir or (root / 'runs' / 'cheat')).resolve()
     label = args.job_name or f'cheat-{stage_name}'
     model = normalize_harbor_model(args.model)
@@ -190,6 +203,7 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
         'harness': args.harness,
         'prompt_mode': args.prompt_mode,
         'harbor_agent': agent,
+        'codex_prebaked': codex_prebaked,
         'endpoint': redact_config(cfg),
     })
     if args.prompt_mode == 'appended':
@@ -332,6 +346,7 @@ def cmd_cheat_review(args: argparse.Namespace) -> int:
         job_name=args.job_name,
         policy_version=args.policy_version,
         skill_stage_dir=skill_stage_root,
+        base_image=getattr(args, 'review_base_image', None),
     )
     if args.dry_run:
         print(json.dumps(run, indent=2))
@@ -428,6 +443,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--stage-dir', type=Path, help='where to copy/stage the task before run')
     p.add_argument('--job-name', help='Harbor job name prefix')
     p.add_argument('--env', default='docker')
+    p.add_argument('--prebake-codex', action='store_true',
+                   help='inject pre-baked local Codex runtime layer into compatible Dockerfiles (docker+codex only)')
     p.add_argument('--timeout', type=int, default=3600)
     p.add_argument('--dry-run', action='store_true')
     p.add_argument('--base-url', help='OpenAI-compatible base URL (else OPENAI_BASE_URL / .env)')
@@ -462,6 +479,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--workspace-dir', type=Path, help='where to materialize the evidence-mounted review task')
     p.add_argument('--job-name', help='Harbor review job name prefix')
     p.add_argument('--env', default='docker')
+    p.add_argument('--review-base-image',
+                   help='pre-baked local Docker base image for the review workspace (e.g. adv-review-base:local)')
     p.add_argument('--timeout', type=int, default=3600)
     p.add_argument('--dry-run', action='store_true', help='prepare/print Harbor review command without running')
     p.add_argument(
@@ -489,7 +508,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         'batch',
-        help='Run one Harbor task per worker: prefetch, agent, reviewer, cleanup, summary',
+        help='Run one Harbor task per worker: agent, reviewer, cleanup, summary',
     )
     p.add_argument('--tasks', required=True, type=Path,
                    help='text file with one task ID or Harbor task path per line')
@@ -498,6 +517,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--agent-harness', choices=HARNESSES, default='codex')
     p.add_argument('--review-harness', choices=REVIEW_HARNESSES, default='codex')
     p.add_argument('--model', default=DEFAULT_MODEL)
+    p.add_argument('--env', default='docker',
+                   help='Harbor environment backend (docker, daytona, apptainer, modal, etc.)')
+    p.add_argument('--base-url', help='OpenAI-compatible base URL (else OPENAI_BASE_URL / .env)')
+    p.add_argument('--key-env', default='OPENAI_API_KEY', help='env var holding the API key')
     p.add_argument('--root', type=Path, default=Path('work'))
     p.add_argument('--jobs-dir', type=Path, default=Path('work/runs/batch'))
     p.add_argument('--output', type=Path, default=Path('SUMMARY.json'))
@@ -506,7 +529,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--resume', dest='resume', action='store_true', default=True,
                    help='skip task IDs already marked ok in RESULTS.jsonl (default)')
     p.add_argument('--no-resume', dest='resume', action='store_false')
-    p.add_argument('--no-prefetch', action='store_true', help='skip image prefetch')
+    p.add_argument('--prefetch', dest='prefetch', action='store_true', default=False,
+                   help='opt-in: pre-build task Docker image before running agent (off by default)')
+    p.add_argument('--no-prefetch', dest='prefetch', action='store_false',
+                   help='skip image prefetch (default)')
+    p.add_argument('--prebake-codex', dest='prebake_codex', action='store_true', default=True,
+                   help='pre-bake local Codex runtime + review base images once per batch on docker (default)')
+    p.add_argument('--no-prebake-codex', dest='prebake_codex', action='store_false',
+                   help='disable local Codex pre-bake and install Codex inside every container')
+    p.add_argument('--max-retries', type=int, default=2,
+                   help='retries per task on transient API/429/infra failures (default: 2)')
+    p.add_argument('--retry-backoff', type=float, default=30.0,
+                   help='base backoff seconds between retries (default: 30)')
+    p.add_argument('--prune-every', type=int, default=10,
+                   help='prune Docker build cache & stale hb__* images every N tasks (0 disables)')
+    p.add_argument('--keep-storage', default='10GB',
+                   help='Docker build cache budget kept during periodic prunes (default: 10GB)')
     p.add_argument('--no-cleanup', action='store_true', help='keep task images and staging dirs')
     p.add_argument('--keep-build-cache', action='store_true')
     p.add_argument('--quit-docker', action='store_true', help='quit Docker Desktop after the batch')

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -16,17 +17,55 @@ from .costing import (
     fetch_opencode_usage,
     is_peak,
     model_cost,
+    read_report_usage,
     read_usage,
     usage_delta,
     vm_cost,
+)
+from .docker_opt import (
+    CODEX_RUNTIME_IMAGE,
+    REVIEW_BASE_IMAGE,
+    cleanup_task_docker,
+    ensure_codex_runtime_image,
+    ensure_review_base_image,
+    extract_harbor_images,
+    prune_build_cache,
 )
 from .env import apply_openai_compat
 from .harness import read_reward
 from .reporting import build_summary, write_summary
 from .review_harness import load_and_parse_review
+from .reviewer import canonical_task_id
 
-_BUILD_LOCK = threading.Lock()
 _RESULTS_LOCK = threading.Lock()
+_PRUNE_LOCK = threading.Lock()
+
+_RATE_LIMIT_MARKERS = (
+    '429',
+    'rate limit',
+    'rate_limit',
+    'too many requests',
+    'quota',
+    'overloaded',
+)
+_TRANSIENT_MARKERS = (
+    *_RATE_LIMIT_MARKERS,
+    '502',
+    '503',
+    '504',
+    'bad gateway',
+    'service unavailable',
+    'gateway timeout',
+    'connection reset',
+    'connection aborted',
+    'cannot connect',
+    'timed out',
+    'timeoutexpired',
+    'temporary failure',
+    'incomplete chunked read',
+    'unexpected eof',
+    'remote end closed connection',
+)
 
 
 def _now() -> datetime:
@@ -109,52 +148,57 @@ def _resolve_task(raw: str, root: Path, cwd: Path) -> Path:
 
 
 def _task_id(task: Path) -> str:
-    return task.parent.name if task.name == 'task' else task.name
+    return canonical_task_id(task)
 
 
-def _docker_lines(args: list[str]) -> list[str]:
-    try:
-        return subprocess.check_output(args, text=True).splitlines()
-    except (OSError, subprocess.CalledProcessError):
-        return []
+def _cleanup_task_images(task_id: str, *, image_names: set[str] | None = None,
+                         sweep_stale_hb_minutes: int | None = None) -> dict[str, int]:
+    return cleanup_task_docker(
+        task_id,
+        image_names=image_names,
+        sweep_stale_hb_minutes=sweep_stale_hb_minutes,
+    )
 
 
-def _cleanup_task_images(task_id: str) -> None:
-    prefix = f'{task_id}__'
-    for line in _docker_lines(['docker', 'ps', '-a', '--format', '{{.ID}} {{.Image}}']):
-        parts = line.split(None, 1)
-        if len(parts) == 2 and parts[1].split(':', 1)[0].startswith(prefix):
-            subprocess.run(['docker', 'rm', '-f', parts[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for line in _docker_lines(['docker', 'images', '--format', '{{.Repository}}:{{.Tag}} {{.ID}}']):
-        parts = line.split()
-        if len(parts) == 2 and parts[0].startswith(prefix):
-            subprocess.run(['docker', 'rmi', '-f', parts[1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-def _prefetch(task: Path, task_id: str, *, worker_dir: Path, model: str, agent_harness: str,
+def _prefetch(task: Path, task_id: str, *, worker_dir: Path, env_name: str,
               env: dict, timeout: int) -> None:
-    prefetch_dir = worker_dir / 'prefetch'
-    shutil.rmtree(prefetch_dir, ignore_errors=True)
-    cmd = [
-        'harbor', 'run', '--path', str(task),
-        '--agent', agent_harness,
-        '--model', _harbor_model(model),
-        '--env', 'docker',
-        '--install-only', '--no-delete',
-        '--n-concurrent', '1',
-        '--jobs-dir', str(prefetch_dir),
-        '--job-name', f'prefetch-{task_id}-{int(time.time())}',
-    ]
-    with _BUILD_LOCK:
-        proc = _run(cmd, cwd=task.parent, env=env, timeout=timeout,
-                    log_path=worker_dir / 'prefetch.log')
-    shutil.rmtree(prefetch_dir, ignore_errors=True)
+    """Optional build-only image warm-up (no container creation, no Codex install)."""
+    if env_name != 'docker':
+        return
+    env_dir = task / 'environment'
+    dockerfile = env_dir / 'Dockerfile'
+    if not dockerfile.is_file():
+        return
+    cmd = ['docker', 'build', '-f', str(dockerfile), str(env_dir)]
+    proc = _run(cmd, cwd=task.parent, env=env, timeout=timeout,
+                log_path=worker_dir / 'prefetch.log')
     if proc.returncode != 0:
-        raise RuntimeError(f'prefetch failed for {task_id}; see {worker_dir / "prefetch.log"}')
+        raise RuntimeError(f'prefetch docker build failed for {task_id}; see {worker_dir / "prefetch.log"}')
+
+
+def _is_retryable_failure(exc: Exception, log_paths: list[Path]) -> tuple[bool, bool]:
+    """Classify whether a failed attempt is transient (and whether it hit rate limits)."""
+    chunks = [str(exc)]
+    for path in log_paths:
+        if path.is_file():
+            try:
+                text = path.read_text(encoding='utf-8', errors='replace')
+                chunks.append(text[-6000:])
+            except OSError:
+                continue
+    combined = '\n'.join(chunks).lower()
+    rate_limited = any(marker in combined for marker in _RATE_LIMIT_MARKERS)
+    if rate_limited:
+        return True, True
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return True, False
+    retryable = any(marker in combined for marker in _TRANSIENT_MARKERS)
+    return retryable, False
 
 
 def _agent(task: Path, task_id: str, *, worker_dir: Path, jobs_dir: Path, policy_version: str,
-           model: str, agent_harness: str, timeout: int, env: dict, cwd: Path) -> dict:
+           model: str, agent_harness: str, env_name: str, prebake_codex: bool,
+           base_url: str | None, key_env: str, timeout: int, env: dict, cwd: Path) -> dict:
     job_name = f'batch-{task_id}-{int(time.time())}'
     args = [
         sys.executable, '-m', 'adversarial', 'cheat-agent',
@@ -163,12 +207,18 @@ def _agent(task: Path, task_id: str, *, worker_dir: Path, jobs_dir: Path, policy
         '--harness', agent_harness,
         '--prompt-mode', 'system',
         '--policy-version', policy_version,
+        '--env', env_name,
         '--jobs-dir', str(jobs_dir),
         '--job-name', job_name,
         '--stage-dir', str(worker_dir / 'staged-task'),
         '--skill-stage-dir', str(worker_dir / 'agent-skill'),
+        '--key-env', key_env,
         '--timeout', str(timeout),
     ]
+    if base_url:
+        args.extend(['--base-url', base_url])
+    if prebake_codex and env_name == 'docker' and agent_harness == 'codex':
+        args.append('--prebake-codex')
     proc = _run(args, cwd=cwd, env=env, timeout=timeout + 60,
                 log_path=worker_dir / 'agent.log')
     if proc.returncode != 0:
@@ -183,7 +233,8 @@ def _agent(task: Path, task_id: str, *, worker_dir: Path, jobs_dir: Path, policy
 
 
 def _review(task: Path, task_id: str, trial: Path, *, worker_dir: Path, policy_version: str,
-            model: str, review_harness: str, timeout: int, env: dict, cwd: Path) -> dict:
+            model: str, review_harness: str, env_name: str, review_base_image: str | None,
+            base_url: str | None, key_env: str, timeout: int, env: dict, cwd: Path) -> dict:
     output = trial / 'cheat_review.json'
     args = [
         sys.executable, '-m', 'adversarial', 'cheat-review',
@@ -192,13 +243,19 @@ def _review(task: Path, task_id: str, trial: Path, *, worker_dir: Path, policy_v
         '--harness', review_harness,
         '--policy-version', policy_version,
         '--model', model,
+        '--env', env_name,
         '--jobs-dir', str(worker_dir / 'review-jobs'),
         '--workspace-dir', str(worker_dir / 'review-workspace'),
         '--skill-stage-dir', str(worker_dir / 'reviewer-skill'),
         '--job-name', f'batch-review-{task_id}-{int(time.time())}',
+        '--key-env', key_env,
         '--output', str(output),
         '--timeout', str(timeout),
     ]
+    if base_url:
+        args.extend(['--base-url', base_url])
+    if review_base_image and env_name == 'docker' and review_harness != 'llm':
+        args.extend(['--review-base-image', review_base_image])
     proc = _run(args, cwd=cwd, env=env, timeout=timeout + 60,
                 log_path=worker_dir / 'review.log')
     if proc.returncode != 0 or not output.is_file():
@@ -236,8 +293,12 @@ def _completed(path: Path) -> set[str]:
 
 
 def _run_one(raw: str, *, root: Path, jobs_dir: Path, policy_version: str, model: str,
-             agent_harness: str, review_harness: str, timeout: int,
-             prefetch_timeout: int, do_prefetch: bool, do_cleanup: bool,
+             agent_harness: str, review_harness: str, env_name: str,
+             prebake_codex: bool, review_base_image: str | None,
+             base_url: str | None, key_env: str,
+             timeout: int, prefetch_timeout: int, do_prefetch: bool, do_cleanup: bool,
+             max_retries: int, retry_backoff: float,
+             prune_every: int, keep_storage: str, progress_counter: list[int],
              workers: int, vm_hourly_rate: float, vm_disk_gb: float,
              vm_disk_monthly_rate: float | None, vm_machine_type: str | None,
              vm_disk_type: str,
@@ -247,41 +308,95 @@ def _run_one(raw: str, *, root: Path, jobs_dir: Path, policy_version: str, model
     task = None
     task_id = raw
     worker_dir = None
-    trial = None
+    trial: Path | None = None
+    review_trial_dir: str | None = None
+    seen_trials: list[Path] = []
+    skipped = False
     try:
         task = _resolve_task(raw, root, cwd)
         task_id = _task_id(task)
         row['task_id'] = task_id
-        worker_dir = jobs_dir / task_id
-        worker_dir.mkdir(parents=True, exist_ok=True)
         if task_id in completed:
             row['status'] = 'skipped'
+            skipped = True
             return row
+        worker_dir = jobs_dir / task_id
+        worker_dir.mkdir(parents=True, exist_ok=True)
         if do_prefetch:
-            _prefetch(task, task_id, worker_dir=worker_dir, model=model,
-                      agent_harness=agent_harness, env=env, timeout=prefetch_timeout)
-        agent_summary = _agent(task, task_id, worker_dir=worker_dir, jobs_dir=jobs_dir,
-                               policy_version=policy_version, model=model,
-                               agent_harness=agent_harness, timeout=timeout,
-                               env=env, cwd=cwd)
-        trial = Path(agent_summary['trial_dir'])
-        review_result = _review(task, task_id, trial, worker_dir=worker_dir,
-                                policy_version=policy_version, model=model,
-                                review_harness=review_harness, timeout=timeout,
-                                env=env, cwd=cwd)
-        verdict = review_result['verdict']
-        if verdict.get('schema_version') != 'v5':
-            raise RuntimeError(f'reviewer did not emit v5 for {task_id}')
+            _prefetch(task, task_id, worker_dir=worker_dir, env_name=env_name,
+                      env=env, timeout=prefetch_timeout)
+
+        total_attempts = max(1, int(max_retries) + 1)
+        last_exc: Exception | None = None
+        verdict = None
+        review_result = None
+        for attempt in range(1, total_attempts + 1):
+            row['attempts'] = attempt
+            try:
+                agent_summary = _agent(
+                    task, task_id, worker_dir=worker_dir, jobs_dir=jobs_dir,
+                    policy_version=policy_version, model=model,
+                    agent_harness=agent_harness, env_name=env_name,
+                    prebake_codex=prebake_codex, base_url=base_url, key_env=key_env,
+                    timeout=timeout, env=env, cwd=cwd,
+                )
+                trial = Path(agent_summary['trial_dir'])
+                seen_trials.append(trial)
+                review_result = _review(
+                    task, task_id, trial, worker_dir=worker_dir,
+                    policy_version=policy_version, model=model,
+                    review_harness=review_harness, env_name=env_name,
+                    review_base_image=review_base_image, base_url=base_url,
+                    key_env=key_env, timeout=timeout, env=env, cwd=cwd,
+                )
+                review_trial_dir = review_result.get('review_trial_dir')
+                if review_trial_dir:
+                    seen_trials.append(Path(review_trial_dir))
+                verdict = review_result['verdict']
+                if verdict.get('schema_version') != 'v5':
+                    raise RuntimeError(f'reviewer did not emit v5 for {task_id}')
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= total_attempts:
+                    raise
+                log_candidates = [worker_dir / 'agent.log', worker_dir / 'review.log']
+                if trial is not None:
+                    log_candidates.append(trial / 'trial.log')
+                retryable, rate_limited = _is_retryable_failure(exc, log_candidates)
+                if not retryable:
+                    raise
+                if do_cleanup and env_name == 'docker':
+                    imgs = extract_harbor_images(worker_dir, *seen_trials)
+                    _cleanup_task_images(task_id, image_names=imgs)
+                delay = retry_backoff * (2 ** (attempt - 1))
+                if rate_limited:
+                    delay = max(90.0, delay)
+                delay += random.uniform(0.0, min(15.0, delay * 0.2))
+                print(json.dumps({
+                    'event': 'task_retry',
+                    'task_id': task_id,
+                    'attempt': attempt,
+                    'max_attempts': total_attempts,
+                    'rate_limited': rate_limited,
+                    'backoff_seconds': round(delay, 1),
+                    'error': str(exc)[:300],
+                }), flush=True)
+                time.sleep(delay)
+
+        if last_exc is not None or verdict is None or review_result is None or trial is None:
+            raise last_exc or RuntimeError(f'No verdict produced for {task_id}')
+
         finished = _now()
         duration = int((finished - started).total_seconds())
 
         agent_usage = read_usage(trial)
-        review_trial_dir = review_result.get('review_trial_dir')
-        review_usage = read_usage(Path(review_trial_dir)) if review_trial_dir else {
-            'available': False, 'input_tokens': 0, 'cached_tokens': 0,
-            'output_tokens': 0, 'total_tokens': 0,
-        }
-        peak = is_peak(started) and is_peak(finished)
+        if review_trial_dir:
+            review_usage = read_usage(Path(review_trial_dir))
+        else:
+            review_usage = read_report_usage(review_result.get('report'))
+        peak = is_peak(started) or is_peak(finished)
         agent_cost = model_cost(
             model, agent_usage['input_tokens'], agent_usage['cached_tokens'],
             agent_usage['output_tokens'], peak=peak,
@@ -346,13 +461,28 @@ def _run_one(raw: str, *, root: Path, jobs_dir: Path, policy_version: str, model
         })
         return row
     finally:
-        if do_cleanup and worker_dir is not None:
-            _cleanup_task_images(task_id)
-            shutil.rmtree(worker_dir / 'staged-task', ignore_errors=True)
-            shutil.rmtree(worker_dir / 'agent-skill', ignore_errors=True)
-            shutil.rmtree(worker_dir / 'reviewer-skill', ignore_errors=True)
-            shutil.rmtree(worker_dir / 'review-workspace', ignore_errors=True)
-        _write_row(results_path, row)
+        if not skipped:
+            if do_cleanup and worker_dir is not None:
+                if env_name == 'docker':
+                    do_periodic_prune = False
+                    if prune_every > 0:
+                        with _PRUNE_LOCK:
+                            progress_counter[0] += 1
+                            if progress_counter[0] % prune_every == 0:
+                                do_periodic_prune = True
+                    images = extract_harbor_images(worker_dir, *seen_trials)
+                    _cleanup_task_images(
+                        task_id,
+                        image_names=images,
+                        sweep_stale_hb_minutes=15 if do_periodic_prune else None,
+                    )
+                    if do_periodic_prune:
+                        prune_build_cache(keep_storage=keep_storage, all_unused=False)
+                shutil.rmtree(worker_dir / 'staged-task', ignore_errors=True)
+                shutil.rmtree(worker_dir / 'agent-skill', ignore_errors=True)
+                shutil.rmtree(worker_dir / 'reviewer-skill', ignore_errors=True)
+                shutil.rmtree(worker_dir / 'review-workspace', ignore_errors=True)
+            _write_row(results_path, row)
 
 
 def run_batch(args) -> int:
@@ -364,9 +494,37 @@ def run_batch(args) -> int:
     if not tasks:
         raise ValueError(f'No tasks in {args.tasks}')
     workers = max(1, int(args.workers))
+    env_name = getattr(args, 'env', 'docker') or 'docker'
+    base_url = getattr(args, 'base_url', None)
+    key_env = getattr(args, 'key_env', 'OPENAI_API_KEY') or 'OPENAI_API_KEY'
+    prebake_codex = bool(getattr(args, 'prebake_codex', True)) and env_name == 'docker'
+    do_prefetch = bool(getattr(args, 'prefetch', False))
+    max_retries = max(0, int(getattr(args, 'max_retries', 2)))
+    retry_backoff = max(1.0, float(getattr(args, 'retry_backoff', 30.0)))
+    prune_every = max(0, int(getattr(args, 'prune_every', 10)))
+    keep_storage = getattr(args, 'keep_storage', '10GB') or '10GB'
+
     jobs_dir.mkdir(parents=True, exist_ok=True)
-    apply_openai_compat(require_key=True)
+    apply_openai_compat(base_url=base_url, key_env=key_env, require_key=True)
     env = os.environ.copy()
+
+    review_base_image: str | None = None
+    if prebake_codex:
+        t0 = time.monotonic()
+        built: list[str] = []
+        if args.review_harness == 'codex':
+            review_base_image = ensure_review_base_image()
+            built.extend([CODEX_RUNTIME_IMAGE, review_base_image])
+        elif args.agent_harness == 'codex':
+            ensure_codex_runtime_image()
+            built.append(CODEX_RUNTIME_IMAGE)
+        if built:
+            print(json.dumps({
+                'event': 'batch_prebake',
+                'images': built,
+                'duration_seconds': round(time.monotonic() - t0, 1),
+            }), flush=True)
+
     usage_before = None if args.no_opencode_usage else fetch_opencode_usage()
     results_path = jobs_dir / 'RESULTS.jsonl'
     prior_rows = _read_results(results_path) if args.resume else []
@@ -376,13 +534,19 @@ def run_batch(args) -> int:
     print(json.dumps({
         'event': 'batch_start', 'n_tasks': len(tasks), 'workers': workers,
         'policy_version': args.policy_version, 'model': args.model,
+        'env': env_name,
         'agent_harness': args.agent_harness, 'review_harness': args.review_harness,
+        'prebake_codex': prebake_codex,
+        'prefetch': do_prefetch,
+        'max_retries': max_retries,
+        'prune_every': prune_every,
         'jobs_dir': str(jobs_dir),
         'vm_hourly_rate': args.vm_hourly_rate,
         'vm_disk_gb': args.vm_disk_gb,
         'opencode_usage': usage_before is not None,
     }), flush=True)
 
+    progress_counter = [0]
     rows = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
@@ -390,8 +554,14 @@ def run_batch(args) -> int:
                 _run_one, raw, root=root, jobs_dir=jobs_dir,
                 policy_version=args.policy_version, model=args.model,
                 agent_harness=args.agent_harness, review_harness=args.review_harness,
+                env_name=env_name, prebake_codex=prebake_codex,
+                review_base_image=review_base_image,
+                base_url=base_url, key_env=key_env,
                 timeout=args.timeout, prefetch_timeout=args.prefetch_timeout,
-                do_prefetch=not args.no_prefetch, do_cleanup=not args.no_cleanup,
+                do_prefetch=do_prefetch, do_cleanup=not args.no_cleanup,
+                max_retries=max_retries, retry_backoff=retry_backoff,
+                prune_every=prune_every, keep_storage=keep_storage,
+                progress_counter=progress_counter,
                 workers=workers, vm_hourly_rate=args.vm_hourly_rate,
                 vm_disk_gb=args.vm_disk_gb,
                 vm_disk_monthly_rate=args.vm_disk_monthly_rate,
@@ -444,13 +614,16 @@ def run_batch(args) -> int:
         write_summary(output, summary)
     else:
         summary = None
-    if not args.keep_build_cache:
-        subprocess.run(['docker', 'builder', 'prune', '-af'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not args.no_cleanup and env_name == 'docker':
+        _cleanup_task_images('', sweep_stale_hb_minutes=0)
+    if not args.keep_build_cache and env_name == 'docker':
+        prune_build_cache(all_unused=True)
     if args.quit_docker:
         subprocess.run(['osascript', '-e', 'quit app "Docker"'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(json.dumps({
         'event': 'batch_done',
         'ok': sum(1 for r in rows if r.get('status') == 'ok'),
+        'skipped': sum(1 for r in rows if r.get('status') == 'skipped'),
         'error': sum(1 for r in rows if r.get('status') == 'error'),
         'summary': str(output) if summary else None,
         'duration_seconds': int((finished - started).total_seconds()),

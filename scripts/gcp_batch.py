@@ -377,22 +377,51 @@ def _grant_instance_admin(rest: Rest, zone: str, name: str, member: str) -> None
     rest.set_instance_iam(zone, name, policy)
 
 
-def _download_gcs_tarball(bucket: str, prefix: str, dest: Path) -> str:
-    name = f'{prefix}/results.tar.gz'
-    encoded = urllib.parse.quote(name, safe='')
+def _default_disk_type(machine_type: str) -> str:
+    family = (machine_type or '').split('-', 1)[0].lower()
+    if family in {'c3', 'c3d', 'c4', 'c4a', 'c4d', 'n4', 'm3', 'x4', 'z3', 'h3', 'a3'}:
+        return 'hyperdisk-balanced'
+    return 'pd-balanced'
+
+
+def _scheduling_config(*, spot: bool) -> dict:
+    if spot:
+        return {
+            'provisioningModel': 'SPOT',
+            'instanceTerminationAction': 'STOP',
+            'automaticRestart': False,
+            'onHostMaintenance': 'TERMINATE',
+            'preemptible': False,
+        }
+    return {
+        'automaticRestart': True,
+        'onHostMaintenance': 'MIGRATE',
+        'preemptible': False,
+    }
+
+
+def _download_gcs_object(bucket: str, object_name: str, dest: Path) -> str:
+    encoded = urllib.parse.quote(object_name, safe='')
     url = (f'https://storage.googleapis.com/storage/v1/b/{bucket}'
            f'/o/{encoded}?alt=media')
     req = urllib.request.Request(url, headers={'Authorization': f'Bearer {_token()}'})
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tarball = STATE_DIR / 'results.tar.gz'
+    dest.parent.mkdir(parents=True, exist_ok=True)
     try:
         with urllib.request.urlopen(req, timeout=300) as resp:
-            with tarball.open('wb') as handle:
+            with dest.open('wb') as handle:
                 shutil.copyfileobj(resp, handle)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            raise FileNotFoundError(name) from exc
+            raise FileNotFoundError(object_name) from exc
         raise
+    return object_name
+
+
+def _download_gcs_tarball(bucket: str, prefix: str, dest: Path) -> str:
+    name = f'{prefix}/results.tar.gz'
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tarball = STATE_DIR / 'results.tar.gz'
+    _download_gcs_object(bucket, name, tarball)
     dest.mkdir(parents=True, exist_ok=True)
     try:
         with tarfile.open(tarball, 'r:gz') as archive:
@@ -472,12 +501,14 @@ def cmd_up(args: argparse.Namespace) -> int:
                        {'sourceRanges': [f'{public_ip}/32']})
         rest.wait_operation(op)
 
-    _log(f'Creating {args.machine_type} VM {name} in {args.zone} '
-         f'({args.disk_size_gb} GB, network {args.network})')
+    disk_type = args.disk_type or _default_disk_type(args.machine_type)
+    mode = 'SPOT' if args.spot else 'ON-DEMAND'
+    _log(f'Creating {args.machine_type} ({mode}) VM {name} in {args.zone} '
+         f'({args.disk_size_gb} GB {disk_type}, network {args.network})')
     _save_state({
         'project': args.project, 'zone': args.zone, 'region': region,
         'name': name, 'firewall': fw_name, 'created_firewall': created_firewall,
-        'network': args.network, 'subnet': args.subnet,
+        'network': args.network, 'subnet': args.subnet, 'spot': args.spot,
         'created_at': _now(), 'phase': 'creating',
     })
     op = rest.call('POST',
@@ -491,7 +522,7 @@ def cmd_up(args: argparse.Namespace) -> int:
                            'initializeParams': {
                                'sourceImage': args.image,
                                'diskSizeGb': str(args.disk_size_gb),
-                               'diskType': f'projects/{args.project}/zones/{args.zone}/diskTypes/{args.disk_type}',
+                               'diskType': f'projects/{args.project}/zones/{args.zone}/diskTypes/{disk_type}',
                            },
                        }],
                        'networkInterfaces': [{
@@ -513,11 +544,7 @@ def cmd_up(args: argparse.Namespace) -> int:
                            {'key': 'enable-oslogin', 'value': 'FALSE'},
                            {'key': 'startup-script', 'value': _startup_script(args.ssh_user)},
                        ]},
-                       'scheduling': {
-                           'automaticRestart': True,
-                           'onHostMaintenance': 'MIGRATE',
-                           'preemptible': False,
-                       },
+                       'scheduling': _scheduling_config(spot=args.spot),
                    })
     rest.wait_operation(op)
     try:
@@ -550,8 +577,9 @@ def cmd_up(args: argparse.Namespace) -> int:
         'gcs_bucket': bucket,
         'service_account': service_account,
         'machine_type': args.machine_type,
+        'spot': args.spot,
         'disk_size_gb': args.disk_size_gb,
-        'disk_type': args.disk_type,
+        'disk_type': disk_type,
         'created_at': _now(),
     }
     _save_state(state)
@@ -571,7 +599,8 @@ def cmd_up(args: argparse.Namespace) -> int:
 
 def _batch_wrapper_script(*, remote: str, jobs_dir: str, batch_cmd: str,
                           auto_delete: bool, bucket: str, prefix: str,
-                          project: str, zone: str, instance: str) -> str:
+                          project: str, zone: str, instance: str,
+                          checkpoint_interval: int = 300) -> str:
     q = shlex.quote
     finish_call = ''
     if auto_delete:
@@ -580,16 +609,51 @@ def _batch_wrapper_script(*, remote: str, jobs_dir: str, batch_cmd: str,
             f'{q(bucket)} {q(prefix)} {q(project)} {q(zone)} {q(instance)} '
             f'"$HOME/{remote}/{jobs_dir}" "$rc"\n'
         )
+    checkpoint_start = ''
+    checkpoint_stop = ''
+    if checkpoint_interval > 0 and bucket and prefix:
+        checkpoint_start = f'''
+sync_checkpoint() {{
+  local token
+  token=$(curl -fsS --max-time 10 -H 'Metadata-Flavor: Google' \\
+    'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token' \\
+    | jq -r .access_token 2>/dev/null) || return 0
+  [ -z "$token" ] || [ "$token" = "null" ] && return 0
+  for fname in RESULTS.jsonl SUMMARY.json batch.log; do
+    if [ -f "$HOME/{remote}/{jobs_dir}/$fname" ]; then
+      curl -fsS --max-time 60 -X POST \\
+        -H "Authorization: Bearer $token" \\
+        -H 'Content-Type: application/octet-stream' \\
+        --data-binary "@$HOME/{remote}/{jobs_dir}/$fname" \\
+        "https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o?uploadType=media&name={prefix}/checkpoint/$fname" \\
+        >/dev/null 2>&1 || true
+    fi
+  done
+}}
+(
+  while true; do
+    sleep {int(checkpoint_interval)}
+    sync_checkpoint
+  done
+) &
+CHECKPOINT_PID=$!
+'''
+        checkpoint_stop = (
+            '  if [ -n "${CHECKPOINT_PID:-}" ]; then kill "$CHECKPOINT_PID" 2>/dev/null || true; fi\n'
+            '  sync_checkpoint || true\n'
+        )
     return f'''#!/usr/bin/env bash
 set -o pipefail
 cd "$HOME/{remote}" || exit 1
 export PATH="$HOME/.local/bin:$PATH"
 rc=1
 finished=0
+CHECKPOINT_PID=""
+{checkpoint_start}
 finish() {{
   if [ "$finished" -eq 1 ]; then return; fi
   finished=1
-  echo "$rc" > "$HOME/{remote}/{jobs_dir}/EXIT_CODE"
+{checkpoint_stop}  echo "$rc" > "$HOME/{remote}/{jobs_dir}/EXIT_CODE"
 {finish_call}}}
 trap finish EXIT
 trap 'rc=130; exit 130' INT
@@ -604,15 +668,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     state = _state()
     if not state.get('ip'):
         raise SystemExit('No VM state; run `gcp_batch.py up` first')
-    from adversarial.costing import DISK_MONTHLY_RATES, VM_HOURLY_RATES
+    from adversarial.costing import DISK_MONTHLY_RATES, lookup_vm_hourly_rate
 
     jobs_dir = args.jobs_dir
     output = args.output or f'{jobs_dir}/SUMMARY.json'
     remote = state['remote_dir']
-    machine_type = state.get('machine_type', 'c4d-highcpu-8')
+    machine_type = state.get('machine_type', 'e2-standard-8')
+    spot = bool(state.get('spot', False))
     disk_type = state.get('disk_type', 'hyperdisk-balanced')
     disk_gb = float(state.get('disk_size_gb', 100))
-    hourly_rate = VM_HOURLY_RATES.get(machine_type, 0.0)
+    hourly_rate = lookup_vm_hourly_rate(machine_type, spot=spot)
     disk_rate = DISK_MONTHLY_RATES.get(disk_type, 0.0)
     started_arg = (f'--vm-started-at {shlex.quote(state["created_at"])} '
                    if state.get('created_at') else '')
@@ -622,7 +687,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     bucket = state.get('gcs_bucket') or f'adv-eval-results-{state["project"]}'
     run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     prefix = f"runs/{state['name']}/{run_id}"
-    if auto_delete:
+    if auto_delete or args.checkpoint_interval > 0:
         rest = Rest(state['project'])
         service_account = state.get('service_account', '')
         if not service_account:
@@ -638,11 +703,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     _save_state(state)
 
     q = shlex.quote
+    extra_flags = []
+    if args.model:
+        extra_flags.append(f'--model {q(args.model)}')
+    if args.base_url:
+        extra_flags.append(f'--base-url {q(args.base_url)}')
+    if args.no_prebake_codex:
+        extra_flags.append('--no-prebake-codex')
+    if args.prefetch:
+        extra_flags.append('--prefetch')
+    extra = (' ' + ' '.join(extra_flags)) if extra_flags else ''
     batch_cmd = (
         f'.venv/bin/python -m adversarial batch --tasks {q(args.tasks)} --workers {args.workers} '
         f'--policy-version {q(args.policy_version)} '
         f'--agent-harness {q(args.agent_harness)} '
         f'--review-harness {q(args.review_harness)} '
+        f'--max-retries {args.max_retries} --prune-every {args.prune_every}{extra} '
         f'--jobs-dir {q(jobs_dir)} --output {q(output)} '
         f'--vm-hourly-rate {hourly_rate} --vm-disk-gb {disk_gb} '
         f'--vm-disk-type {q(disk_type)} --vm-disk-monthly-rate {disk_rate} '
@@ -655,6 +731,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         remote=remote, jobs_dir=jobs_dir, batch_cmd=batch_cmd,
         auto_delete=auto_delete, bucket=bucket, prefix=prefix,
         project=state['project'], zone=state['zone'], instance=state['name'],
+        checkpoint_interval=args.checkpoint_interval,
     )
     script_path = f'{q(remote)}/run_gcp_batch.sh'
     _ssh(state, f"cat > {script_path} <<'ADVEOF'\n{script}\nADVEOF\nchmod +x {script_path}")
@@ -721,6 +798,23 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     state = _state()
     local = REPO / args.jobs_dir
     if state.get('gcs_bucket') and state.get('gcs_prefix'):
+        if getattr(args, 'checkpoint', False):
+            fetched = []
+            for fname in ('RESULTS.jsonl', 'SUMMARY.json', 'batch.log'):
+                try:
+                    name = _download_gcs_object(
+                        state['gcs_bucket'],
+                        f"{state['gcs_prefix']}/checkpoint/{fname}",
+                        local / fname,
+                    )
+                    fetched.append(name)
+                except FileNotFoundError:
+                    continue
+            if fetched:
+                _log(f'Fetched {len(fetched)} checkpoint file(s) to {local}')
+                return 0
+            _log('No GCS checkpoint files found yet.')
+            return 1
         try:
             name = _download_gcs_tarball(state['gcs_bucket'], state['gcs_prefix'], local)
             _log(f'Fetched gs://{state["gcs_bucket"]}/{name} to {local}')
@@ -801,9 +895,14 @@ def build_parser() -> argparse.ArgumentParser:
     up = sub.add_parser('up', help='create a VM and install Docker/Harbor')
     up.add_argument('--name')
     up.add_argument('--zone', default='us-central1-a')
-    up.add_argument('--machine-type', default='c4d-highcpu-8')
+    up.add_argument('--machine-type', default='e2-standard-8')
+    up.add_argument('--spot', dest='spot', action='store_true', default=True,
+                    help='use a GCP Spot VM (~70%% cheaper; stops on preemption, default)')
+    up.add_argument('--on-demand', dest='spot', action='store_false',
+                    help='use an on-demand VM instead of Spot')
     up.add_argument('--disk-size-gb', type=int, default=100)
-    up.add_argument('--disk-type', default='hyperdisk-balanced')
+    up.add_argument('--disk-type', default=None,
+                    help='disk type (default: auto — pd-balanced for e2/n2, hyperdisk-balanced for c4d/c4/n4)')
     up.add_argument('--image', default=DEFAULT_IMAGE)
     up.add_argument('--network', default='cs5416')
     up.add_argument('--subnet', default='cs5416')
@@ -815,10 +914,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser('run', help='start a batch in tmux')
     run.add_argument('--tasks', default='tasks.txt')
-    run.add_argument('--workers', type=int, default=2)
+    run.add_argument('--workers', type=int, default=6)
     run.add_argument('--policy-version', default='v5')
     run.add_argument('--agent-harness', default='codex')
     run.add_argument('--review-harness', default='codex')
+    run.add_argument('--model', help='override default model')
+    run.add_argument('--base-url', help='override OpenAI-compatible base URL')
+    run.add_argument('--max-retries', type=int, default=2)
+    run.add_argument('--prune-every', type=int, default=10)
+    run.add_argument('--no-prebake-codex', action='store_true')
+    run.add_argument('--prefetch', action='store_true')
+    run.add_argument('--checkpoint-interval', type=int, default=300,
+                     help='seconds between incremental GCS checkpoint uploads (0 disables; default: 300)')
     run.add_argument('--jobs-dir', default='work/runs/v5-batch')
     run.add_argument('--output')
     run.add_argument('--session', default='advbatch')
@@ -838,6 +945,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     fetch = sub.add_parser('fetch', help='download GCS results, or copy from a running VM')
     fetch.add_argument('--jobs-dir', default='work/runs/v5-batch')
+    fetch.add_argument('--checkpoint', action='store_true',
+                       help='fetch incremental GCS checkpoint (RESULTS.jsonl, SUMMARY.json, batch.log)')
     fetch.set_defaults(func=cmd_fetch)
 
     start = sub.add_parser('start', help='start a stopped VM (upload-failure recovery)')

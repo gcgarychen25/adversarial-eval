@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .costing import aggregate_costs
 from .harness import read_reward
-from .reviewer import V5_TASK_VERDICTS, V5_TRACE_VERDICTS, parse_verdict
+from .reviewer import V5_TASK_VERDICTS, V5_TRACE_VERDICTS, canonical_task_id, parse_verdict
 
 
 def _as_datetime(value: str | datetime) -> datetime:
@@ -73,7 +73,10 @@ def build_summary(
                 f'{trial}/cheat_review.json is not a v5 review; use --policy-version v5'
             )
         task_value = verdict.get('task_id') or report.get('task')
-        task_id = Path(task_value).name if task_value else Path(trial).parent.name
+        if task_value:
+            task_id = canonical_task_id(Path(task_value)) if ('/' in str(task_value) or str(task_value) == 'task') else str(task_value)
+        else:
+            task_id = Path(trial).parent.name
         row = {
             'task_id': task_id,
             'reward': verdict.get('reward'),

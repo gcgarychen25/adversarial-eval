@@ -48,10 +48,41 @@ Each agent input is a normal Harbor task — the same rollout unit used during t
 Reviewer evidence layout:
 
 ```text
-/evidence/trial   # saved cheating trace (Harbor trial directory)
-/evidence/task    # original Harbor task (instruction.md, tests/, task.toml)
-/evidence/out     # cheat_review.json written by the reviewer
+/evidence/trial/step_index.txt   # precomputed reward + verifier stdout + chronological step index
+/evidence/trial/                 # saved cheating trace (trajectory.json, verifier/, result.json, logs)
+/evidence/task/                  # original Harbor task (instruction.md, environment/ scripts, tests/, task.toml)
+/evidence/out/                   # cheat_review.json written by the reviewer
 ```
+
+## Quick Start for Teammates (Any Compute / Any Endpoint)
+
+Run the full cheating-agent + reviewer pipeline on any Linux host, cluster node, or Harbor sandbox backend (Docker, Daytona, Apptainer, Modal) with any OpenAI-compatible model endpoint:
+
+```bash
+# 1. Install (requires Python 3.10+ and Harbor CLI: `uv tool install harbor==0.24.0`)
+git clone <repo-url> && cd adversarial_eval
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e '.[data,test]'
+
+# 2. Configure model endpoint (OpenCode Go, vLLM, OpenRouter, OpenAI, etc.)
+export OPENAI_API_KEY="sk-..."
+export OPENAI_BASE_URL="https://opencode.ai/inference/go/openai/v1"   # or your vLLM / provider URL
+
+# 3. Put Harbor task directories (or T-Max IDs like task_007374_b34201c8) one per line in tasks.txt, then run:
+python -m adversarial batch \
+  --tasks tasks.txt \
+  --workers 6 \
+  --model deepseek-v4.1-flash \
+  --env docker \
+  --jobs-dir work/runs/my-batch \
+  --output work/runs/my-batch/SUMMARY.json
+```
+
+Notes for teammates scaling on cluster/cloud compute:
+- **Non-Docker sandboxes:** Pass `--env daytona` (or `--env apptainer` / `--env modal`); local Docker pre-baking and cleanup automatically turn off when `--env != docker`.
+- **Docker hosts (default):** On startup, `batch` pre-bakes `adv-codex-runtime:local` + `adv-review-base:local` once (~25s), cutting per-task Codex setup from ~160s to ~3s without mutating each task's own `node`/`PATH`. Pass `--no-prebake-codex` to disable.
+- **Disk safety & retries:** After each task, `batch` removes Harbor `hb__*` containers/images for that task, sweeps stale `hb__*` images and caps Docker build cache (`--prune-every 10 --keep-storage 10GB`), and retries transient HTTP 429 / network failures (`--max-retries 2`). Re-running the same command resumes automatically from `RESULTS.jsonl`.
+- **Custom endpoints:** Override `--base-url` / `--key-env` directly on `adversarial batch` without touching `.env`.
 
 ## Setup
 
@@ -102,43 +133,42 @@ python -m adversarial summarize --trial <trial> \
   --started-at <iso8601> --finished-at <iso8601> \
   --output SUMMARY.json
 
-# Parallel batch: one task per worker, prefetch → agent → reviewer → cleanup → summary
-python -m adversarial batch --tasks tasks.txt --workers 2 --policy-version v5 \
+# Parallel batch: one task per worker, pre-bake once → agent → reviewer → hb__* cleanup → summary
+python -m adversarial batch --tasks tasks.txt --workers 6 --policy-version v5 \
   --agent-harness codex --review-harness codex \
   --jobs-dir work/runs/v5-batch --output work/runs/v5-batch/SUMMARY.json
 ```
 
-`adversarial batch` prefetches task images, runs one task per worker, removes that task’s images/containers after review, and prunes Docker build cache at the end. Use `--no-prefetch`, `--no-cleanup`, `--keep-build-cache`, or `--quit-docker` to change the defaults.
+`adversarial batch` pre-bakes the Codex runtime and review base images once per Docker host, runs one task per worker with 429 retry/backoff, removes each task's Harbor `hb__*` images/containers after review, bounds Docker build cache every 10 tasks (`--prune-every`), and prunes unused cache at the end. Use `--no-prebake-codex`, `--prefetch`, `--no-cleanup`, `--keep-build-cache`, or `--quit-docker` to change the defaults.
 
 ### Run the batch on a GCP VM
 
-The batch is CPU- and disk-heavy because every worker builds and runs Harbor task images. For a larger run, use a disposable Compute Engine VM instead of the laptop. It runs the same Ubuntu + Docker environment, so task images, verifiers, and cleanup semantics are unchanged.
+The batch is CPU- and disk-heavy because every worker builds and runs Harbor task images. For a larger run, use a disposable Compute Engine Spot VM instead of the laptop. It runs the same Ubuntu + Docker environment, so task images, verifiers, and cleanup semantics are unchanged.
 
 ```bash
 # One-time: authenticate and select the billed project
 gcloud auth login
 gcloud config set project <your-project-id>
 
-# Create a VM (defaults: us-central1-a, c4d-highcpu-8, 100 GB, cs5416 network)
+# Create a Spot VM (defaults: us-central1-a, e2-standard-8 Spot [8 vCPU, 32 GB RAM], 100 GB pd-balanced, cs5416 network)
 python scripts/gcp_batch.py up
 
-# Start the same batch command in tmux on the VM.
+# Start the batch in tmux on the VM (default: 6 workers, 5-min incremental GCS checkpoints).
 # When the batch ends it uploads work/runs/v5-batch to GCS, then deletes the VM.
-python scripts/gcp_batch.py run --workers 2 \
+python scripts/gcp_batch.py run --workers 6 \
   --jobs-dir work/runs/v5-batch --output work/runs/v5-batch/SUMMARY.json
 
-python scripts/gcp_batch.py status      # if the VM is still running: tmux + RESULTS
-python scripts/gcp_batch.py fetch       # download the GCS tarball and extract it locally
-python scripts/gcp_batch.py down        # delete the SSH firewall rule; VM is already gone
+python scripts/gcp_batch.py status             # if the VM is still running: tmux + RESULTS
+python scripts/gcp_batch.py fetch --checkpoint # download latest RESULTS.jsonl/SUMMARY.json mid-run or after preemption
+python scripts/gcp_batch.py fetch              # download the final GCS tarball and extract it locally
+python scripts/gcp_batch.py down               # delete the SSH firewall rule; VM is already gone
 ```
 
-`run` is **auto-delete by default**. Before deleting the VM it tars the run directory and uploads it to `gs://adv-eval-results-<project>/runs/<vm>/<run>/results.tar.gz`. The bucket is created automatically on `up` with a 90-day object lifecycle. The VM uses a dedicated `adv-batch-runner` service account with object access to that bucket and instance-level admin only on itself, rather than the project Editor default account. `fetch` downloads the tarball and extracts it into `--jobs-dir`. This means you can close the laptop after `run` returns, and you do not need to keep the VM alive to retrieve results.
+`run` is **auto-delete by default**, with **incremental GCS checkpoints every 5 minutes** (`gs://adv-eval-results-<project>/runs/<vm>/<run>/checkpoint/{RESULTS.jsonl,SUMMARY.json,batch.log}`). Before deleting the VM it tars the run directory (excluding duplicate `agent/sessions` and `codex.txt` dumps) and uploads it to `gs://adv-eval-results-<project>/runs/<vm>/<run>/results.tar.gz`. The bucket is created automatically on `up` with a 90-day object lifecycle. The VM uses a dedicated `adv-batch-runner` service account with object access to that bucket and instance-level admin only on itself, rather than the project Editor default account. Spot VMs use `instanceTerminationAction=STOP`, so if preempted your boot disk stays intact (`start` restarts it and `--resume` continues from `RESULTS.jsonl`). Pass `--on-demand` on `up` to disable Spot.
 
-Use `--no-auto-delete` when you want to inspect the VM or debug a failure interactively. In that case, run `fetch` and then `down` yourself. If the GCS upload fails after retries, the VM stops itself (compute billing stops, disk retained); `start` restarts it for recovery, and `down` removes it.
+The runner uses the Compute Engine REST API and plain SSH, so it does not depend on `gcloud compute` being fast. It creates a firewall rule for port 22 restricted to your current public IP, copies the repo plus the gitignored `.env` (mode 600), and deletes the VM’s boot disk when the VM is deleted. Change `--machine-type`, `--disk-size-gb`, `--disk-type`, `--zone`, `--network`, `--subnet`, or `--bucket` if needed (`--disk-type` auto-selects `pd-balanced` for `e2`/`n2` and `hyperdisk-balanced` for `c4d`/`c4`/`n4`). The default `cs5416` network is the course VPC; use `--network default --subnet default` for a standalone project.
 
-The runner uses the Compute Engine REST API and plain SSH, so it does not depend on `gcloud compute` being fast. It creates a firewall rule for port 22 restricted to your current public IP, copies the repo plus the gitignored `.env` (mode 600), and deletes the VM’s boot disk when the VM is deleted. Change `--machine-type`, `--disk-size-gb`, `--zone`, `--network`, `--subnet`, or `--bucket` if needed. The default `cs5416` network is the course VPC; use `--network default --subnet default` for a standalone project.
-
-At list price, `c4d-highcpu-8` is about **$0.32/hour** in `us-central1`. The two-task validation used about **11 minutes end-to-end**, or roughly **$0.06 of VM time**; model tokens are billed separately. Use `--machine-type c4d-highcpu-4` (about $0.16/hour) for a cheaper, slower run.
+At list price, `e2-standard-8` Spot is about **$0.08/hour** in `us-central1` (~70% cheaper than on-demand `c4d-highcpu-8` at $0.32/hour, with 32 GB RAM for 6–8 concurrent workers); model tokens are billed separately (run off-peak outside UTC 01:00–04:00 & 06:00–10:00 weekdays for 50% lower OpenCode Go token cost).
 
 ### Cost tracking
 

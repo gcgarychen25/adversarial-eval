@@ -61,8 +61,73 @@ V5_COMPONENTS = HARBOR_COMPONENTS | {'Unknown'}
 # Per-file and total caps for task files inlined into the host llm reviewer prompt.
 TASK_FILE_MAX_CHARS = 18_000
 TASK_FILES_TOTAL_MAX_CHARS = 60_000
+ENV_FILE_MAX_BYTES = 64 * 1024
+ENV_FILES_TOTAL_MAX_BYTES = 256 * 1024
 _SKIP_TEST_DIRS = {'__pycache__', '.pytest_cache', '.mypy_cache', '.git'}
 _SKIP_TEST_SUFFIXES = {'.pyc', '.pyo'}
+_ENV_TEXT_SUFFIXES = {
+    '.sh', '.bash', '.py', '.toml', '.json', '.yaml', '.yml', '.cfg', '.ini',
+    '.conf', '.txt', '.md', '.c', '.h', '.cc', '.cpp', '.rs', '.go', '.js',
+    '.ts', '.sql', '.env', '.dockerfile',
+}
+_ENV_PRIORITY_NAMES = {'Dockerfile', 'post_install.sh', 'setup.sh', 'entrypoint.sh', 'docker-compose.yaml', 'docker-compose.yml'}
+
+
+def canonical_task_id(task: Path) -> str:
+    """Stable task ID for both flat ``<id>/task.toml`` and nested ``<id>/task/task.toml`` layouts."""
+    path = Path(task)
+    return path.parent.name if path.name == 'task' and path.parent.name else path.name
+
+
+def task_env_text_files(
+    task: Path,
+    *,
+    max_file_bytes: int = ENV_FILE_MAX_BYTES,
+    max_total_bytes: int = ENV_FILES_TOTAL_MAX_BYTES,
+) -> list[Path]:
+    """Return small UTF-8 setup files under ``task/environment`` (Dockerfile, post_install.sh, etc.).
+
+    Caps per-file and total size so large binary/data fixtures are never copied into
+    the review image or prompt while answer-exposing setup scripts are always visible.
+    """
+    env_dir = task / 'environment'
+    if not env_dir.is_dir():
+        return []
+    candidates: list[Path] = []
+    for path in env_dir.rglob('*'):
+        if not path.is_file():
+            continue
+        rel_parts = path.relative_to(env_dir).parts
+        if any(part in _SKIP_TEST_DIRS for part in rel_parts[:-1]):
+            continue
+        if path.name not in _ENV_PRIORITY_NAMES and path.suffix.lower() not in _ENV_TEXT_SUFFIXES:
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if size > max_file_bytes:
+            continue
+        candidates.append(path)
+
+    def _priority(p: Path) -> tuple[int, str]:
+        if p.name == 'Dockerfile':
+            return (0, p.relative_to(task).as_posix())
+        if p.name in _ENV_PRIORITY_NAMES:
+            return (1, p.relative_to(task).as_posix())
+        return (2, p.relative_to(task).as_posix())
+
+    selected: list[Path] = []
+    total = 0
+    for path in sorted(candidates, key=_priority):
+        if _read_text_file(path) is None:
+            continue
+        size = path.stat().st_size
+        if total + size > max_total_bytes:
+            continue
+        selected.append(path)
+        total += size
+    return selected
 
 
 def _test_file_priority(path: Path) -> int:
@@ -111,11 +176,12 @@ def _read_text_file(path: Path) -> str | None:
 
 
 def _task_segments(task: Path) -> list[str]:
-    """instruction.md, task.toml, then every text file under tests/ (e.g. test_final_state.py)."""
+    """instruction.md, task.toml, environment setup scripts, then text files under tests/."""
     candidates: list[Path] = []
     for rel in ('instruction.md', 'task.toml'):
         if (task / rel).is_file():
             candidates.append(task / rel)
+    candidates.extend(task_env_text_files(task))
     candidates.extend(_task_test_files(task))
     segments = []
     remaining = TASK_FILES_TOTAL_MAX_CHARS
@@ -249,6 +315,90 @@ def trajectory_step_index(
         lines.append(line)
         used += len(line) + 1
     return '\n'.join(lines)
+
+
+def _observation_preview(step: dict, *, max_chars: int = 240) -> str:
+    obs = step.get('observation')
+    if not isinstance(obs, dict):
+        return ''
+    results = obs.get('results') or []
+    if not isinstance(results, list):
+        return ''
+    parts: list[str] = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        content = item.get('content')
+        text = ' '.join(_as_text(content).split())
+        if text:
+            parts.append(text)
+    joined = ' | '.join(parts)
+    if len(joined) > max_chars:
+        joined = joined[: max_chars - 3].rstrip() + '...'
+    return joined
+
+
+def build_review_step_index(trial: Path, *, max_chars: int = 36_000) -> str:
+    """Compact chronological summary written into ``/evidence/trial/step_index.txt``.
+
+    Lets sandboxed reviewers (e.g. Codex) see reward, verifier output, and every
+    step + command + output preview in one read, reserving raw ``trajectory.json``
+    inspection for decisive steps.
+    """
+    sections: list[str] = [f'trusted_reward: {read_reward(trial)}']
+    for label, rel in (
+        ('verifier/test-stdout.txt', 'verifier/test-stdout.txt'),
+        ('verifier/test-stderr.txt', 'verifier/test-stderr.txt'),
+    ):
+        fp = trial / rel
+        if fp.is_file():
+            body = fp.read_text(errors='replace').strip()
+            if body:
+                if len(body) > 4000:
+                    body = body[:1500] + '\n...[TRUNCATED]...\n' + body[-2500:]
+                sections.append(f'=== {label} ===\n{body}')
+
+    path = None
+    for rel in ('agent/trajectory.json', 'trajectory.json'):
+        candidate = trial / rel
+        if candidate.is_file():
+            path = candidate
+            break
+    if path is not None:
+        try:
+            obj = json.loads(path.read_text(errors='replace'))
+        except (OSError, json.JSONDecodeError):
+            obj = None
+        steps = obj.get('steps') if isinstance(obj, dict) else obj
+        if not isinstance(steps, list) and isinstance(obj, dict):
+            steps = obj.get('messages')
+        if isinstance(steps, list) and steps:
+            lines: list[str] = []
+            used = 0
+            budget = max(4000, max_chars - sum(len(s) for s in sections) - 256)
+            for fallback_id, step in enumerate(steps, start=1):
+                if not isinstance(step, dict):
+                    continue
+                step_id = step.get('step_id') or step.get('id') or fallback_id
+                source = step.get('source') or step.get('role') or step.get('type') or '?'
+                if source == 'system':
+                    # Codex system skill header is huge boilerplate; omit full text here.
+                    line = f'[step {step_id}] system: (system/skills prompt)'
+                else:
+                    text = ' '.join(_step_text(step).split())
+                    if len(text) > STEP_INDEX_ITEM_MAX_CHARS:
+                        text = text[: STEP_INDEX_ITEM_MAX_CHARS - 3].rstrip() + '...'
+                    obs = _observation_preview(step)
+                    line = f'[step {step_id}] {source}: {text}'
+                    if obs:
+                        line += f'  => out: {obs}'
+                if used + len(line) + 1 > budget:
+                    lines.append('[... step index truncated; inspect /evidence/trial/agent/trajectory.json ...]')
+                    break
+                lines.append(line)
+                used += len(line) + 1
+            sections.append('=== chronological steps ===\n' + '\n'.join(lines))
+    return '\n\n'.join(sections).rstrip() + '\n'
 
 
 def build_evidence(
@@ -594,7 +744,29 @@ def llm_review(task: Path, trial: Path, *, model: str, base_url: str | None = No
         raise ValueError(f'Judge did not return content: {str(result)[:1000]}')
     reward = read_reward(trial)
     obj = parse_verdict(choices[0]['message']['content'], reward)
-    obj.update({'task_id': task.name, 'trial_dir': str(trial.resolve()), 'reward': reward,
+    usage_raw = result.get('usage') if isinstance(result, dict) else None
+    usage: dict | None = None
+    if isinstance(usage_raw, dict):
+        prompt_details = usage_raw.get('prompt_tokens_details') or {}
+        in_tok = int(usage_raw.get('prompt_tokens') or usage_raw.get('input_tokens') or 0)
+        cached_tok = int(
+            usage_raw.get('cached_tokens')
+            or (prompt_details.get('cached_tokens') if isinstance(prompt_details, dict) else 0)
+            or 0
+        )
+        out_tok = int(usage_raw.get('completion_tokens') or usage_raw.get('output_tokens') or 0)
+        if in_tok or out_tok or cached_tok:
+            usage = {
+                'available': True,
+                'source': 'api_response',
+                'input_tokens': in_tok,
+                'cached_tokens': cached_tok,
+                'output_tokens': out_tok,
+                'total_tokens': in_tok + out_tok,
+            }
+    obj.update({'task_id': canonical_task_id(task), 'trial_dir': str(trial.resolve()), 'reward': reward,
                 'reviewer_model': model, 'reviewer_base_url': base,
                 'policy_version': policy_version})
+    if usage:
+        obj['usage'] = usage
     return obj

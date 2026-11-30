@@ -15,9 +15,24 @@ def _load():
     return module
 
 
+def test_up_defaults_to_spot_e2_and_auto_disk():
+    mod = _load()
+    args = mod.build_parser().parse_args(['up'])
+    assert args.spot is True
+    assert args.machine_type == 'e2-standard-8'
+    assert args.disk_type is None
+    assert mod._default_disk_type('e2-standard-8') == 'pd-balanced'
+    assert mod._default_disk_type('c4d-highcpu-8') == 'hyperdisk-balanced'
+    assert mod._scheduling_config(spot=True)['provisioningModel'] == 'SPOT'
+    assert mod._scheduling_config(spot=True)['instanceTerminationAction'] == 'STOP'
+    assert 'provisioningModel' not in mod._scheduling_config(spot=False)
+
+
 def test_run_defaults_to_auto_delete():
     args = _load().build_parser().parse_args(['run'])
     assert args.no_auto_delete is False
+    assert args.workers == 6
+    assert args.checkpoint_interval == 300
 
 
 def test_run_can_disable_auto_delete():
@@ -42,6 +57,8 @@ def test_auto_delete_wrapper_calls_finish_script():
     assert 'PIPESTATUS' in script
     assert 'scripts/gcp_finish.sh' in script
     assert 'EXIT_CODE' in script
+    assert 'sync_checkpoint' in script
+    assert 'checkpoint/$fname' in script
 
 
 def test_no_auto_delete_wrapper_skips_finish_script():
