@@ -21,6 +21,8 @@ def test_up_defaults_to_spot_e2_and_auto_disk():
     assert args.spot is True
     assert args.machine_type == 'e2-standard-8'
     assert args.disk_type is None
+    assert args.network == 'default'
+    assert args.subnet == 'default'
     assert mod._default_disk_type('e2-standard-8') == 'pd-balanced'
     assert mod._default_disk_type('c4d-highcpu-8') == 'hyperdisk-balanced'
     assert mod._scheduling_config(spot=True)['provisioningModel'] == 'SPOT'

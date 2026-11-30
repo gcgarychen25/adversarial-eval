@@ -47,8 +47,6 @@ def _gcloud() -> str:
     candidates = [
         os.environ.get('GCLOUD'),
         shutil.which('gcloud'),
-        str(Path.home() / 'Desktop' / 'ai_builder_tutorial' / 'vllm'
-            / 'google-cloud-sdk' / 'bin' / 'gcloud'),
         str(Path.home() / 'google-cloud-sdk' / 'bin' / 'gcloud'),
     ]
     for candidate in candidates:
@@ -904,8 +902,8 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument('--disk-type', default=None,
                     help='disk type (default: auto — pd-balanced for e2/n2, hyperdisk-balanced for c4d/c4/n4)')
     up.add_argument('--image', default=DEFAULT_IMAGE)
-    up.add_argument('--network', default='cs5416')
-    up.add_argument('--subnet', default='cs5416')
+    up.add_argument('--network', default=os.environ.get('GCP_NETWORK', 'default'))
+    up.add_argument('--subnet', default=os.environ.get('GCP_SUBNET', 'default'))
     up.add_argument('--ssh-user', default='ubuntu')
     up.add_argument('--remote-dir', default='adversarial_eval')
     up.add_argument('--bucket', help='GCS results bucket (default: adv-eval-results-<project>)')

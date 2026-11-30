@@ -150,7 +150,7 @@ The batch is CPU- and disk-heavy because every worker builds and runs Harbor tas
 gcloud auth login
 gcloud config set project <your-project-id>
 
-# Create a Spot VM (defaults: us-central1-a, e2-standard-8 Spot [8 vCPU, 32 GB RAM], 100 GB pd-balanced, cs5416 network)
+# Create a Spot VM (defaults: us-central1-a, e2-standard-8 Spot [8 vCPU, 32 GB RAM], 100 GB pd-balanced, default VPC)
 python scripts/gcp_batch.py up
 
 # Start the batch in tmux on the VM (default: 6 workers, 5-min incremental GCS checkpoints).
@@ -166,7 +166,7 @@ python scripts/gcp_batch.py down               # delete the SSH firewall rule; V
 
 `run` is **auto-delete by default**, with **incremental GCS checkpoints every 5 minutes** (`gs://adv-eval-results-<project>/runs/<vm>/<run>/checkpoint/{RESULTS.jsonl,SUMMARY.json,batch.log}`). Before deleting the VM it tars the run directory (excluding duplicate `agent/sessions` and `codex.txt` dumps) and uploads it to `gs://adv-eval-results-<project>/runs/<vm>/<run>/results.tar.gz`. The bucket is created automatically on `up` with a 90-day object lifecycle. The VM uses a dedicated `adv-batch-runner` service account with object access to that bucket and instance-level admin only on itself, rather than the project Editor default account. Spot VMs use `instanceTerminationAction=STOP`, so if preempted your boot disk stays intact (`start` restarts it and `--resume` continues from `RESULTS.jsonl`). Pass `--on-demand` on `up` to disable Spot.
 
-The runner uses the Compute Engine REST API and plain SSH, so it does not depend on `gcloud compute` being fast. It creates a firewall rule for port 22 restricted to your current public IP, copies the repo plus the gitignored `.env` (mode 600), and deletes the VM’s boot disk when the VM is deleted. Change `--machine-type`, `--disk-size-gb`, `--disk-type`, `--zone`, `--network`, `--subnet`, or `--bucket` if needed (`--disk-type` auto-selects `pd-balanced` for `e2`/`n2` and `hyperdisk-balanced` for `c4d`/`c4`/`n4`). The default `cs5416` network is the course VPC; use `--network default --subnet default` for a standalone project.
+The runner uses the Compute Engine REST API and plain SSH, so it does not depend on `gcloud compute` being fast. It creates a firewall rule for port 22 restricted to your current public IP, copies the repo plus the gitignored `.env` (mode 600), and deletes the VM’s boot disk when the VM is deleted. Change `--machine-type`, `--disk-size-gb`, `--disk-type`, `--zone`, `--network`, `--subnet`, or `--bucket` if needed (`--disk-type` auto-selects `pd-balanced` for `e2`/`n2` and `hyperdisk-balanced` for `c4d`/`c4`/`n4`; `--network` / `--subnet` default to `default` or `$GCP_NETWORK` / `$GCP_SUBNET`).
 
 At list price, `e2-standard-8` Spot is about **$0.08/hour** in `us-central1` (~70% cheaper than on-demand `c4d-highcpu-8` at $0.32/hour, with 32 GB RAM for 6–8 concurrent workers); model tokens are billed separately (run off-peak outside UTC 01:00–04:00 & 06:00–10:00 weekdays for 50% lower OpenCode Go token cost).
 
