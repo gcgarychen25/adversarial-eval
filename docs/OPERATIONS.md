@@ -1,0 +1,138 @@
+# Operations, GCP Runner & Cost Tracking
+
+Detailed operational reference for running `adversarial_eval` at scale on local Docker, cluster sandboxes, or disposable GCP Spot VMs.
+
+---
+
+## Execution Targets (One Code Path)
+
+| Target | Entrypoint | Local Requirements | Notes |
+|---|---|---|---|
+| **Local / Server Docker** | `python -m adversarial batch ...` | Docker + Harbor CLI | Pre-bakes Codex once, cleans `hb__*` images per task, caps build cache |
+| **Non-Docker Harbor Backends** | `python -m adversarial batch --env daytona\|apptainer\|modal ...` | Harbor CLI + backend credentials | Local Docker pre-baking and cleanup disable automatically |
+| **GCP Spot VM** | `python scripts/gcp_batch.py up` → `run` | `gcloud`, `ssh`, `rsync` | Provisions Ubuntu + Docker + Harbor VM, runs `adversarial batch` in tmux, checkpoints to GCS, auto-deletes |
+
+All targets produce identical `RESULTS.jsonl`, `SUMMARY.json`, and per-trial `cheat_review.json` artifacts.
+
+---
+
+## Batch Flags & Docker Lifecycle
+
+```bash
+python -m adversarial batch \
+  --tasks tasks.txt \
+  --workers 6 \
+  --policy-version v5 \
+  --agent-harness codex \
+  --review-harness codex \
+  --model deepseek-v4.1-flash \
+  --env docker \
+  --max-retries 2 \
+  --prune-every 10 \
+  --jobs-dir work/runs/v5-batch \
+  --output work/runs/v5-batch/SUMMARY.json
+```
+
+* **Codex pre-baking (default on Docker):** Before spawning workers, `batch` builds `adv-codex-runtime:local` (Node 22 + `@openai/codex` + self-contained `/usr/local/bin/codex` shim that leaves task `node`/`PATH` untouched) and `adv-review-base:local` (Ubuntu 24.04 + `python3`/`jq`/`ripgrep` + Codex). Compatible Ubuntu 22.04+/Debian 12+ task Dockerfiles receive a fast multi-stage `COPY --from` layer after `post_install.sh`; Alpine and older glibc bases automatically fall back to Harbor's runtime installer. Disable with `--no-prebake-codex`.
+* **Leak-free cleanup:** After each task, `batch` extracts exact Harbor `hb__<hash>` image names from agent + review `trial.log` files and removes only unused containers/images for that task (race-free under parallel workers). Every `--prune-every` tasks (default `10`), it sweeps unreferenced `hb__*` images older than 15 minutes and runs `docker builder prune -f --keep-storage=10GB`. Override with `--no-cleanup`, `--keep-storage`, `--keep-build-cache`, or `--quit-docker`.
+* **Retries & resumability:** Transient HTTP 429 / rate-limit / network errors retry automatically with exponential backoff (`--max-retries`, `--retry-backoff`). Completed task IDs in `RESULTS.jsonl` are skipped on rerun unless `--no-resume` is passed.
+* **Optional build-only prefetch:** Prefetch is off by default; pass `--prefetch` to run a pure `docker build` warm-up (no container creation or Codex install).
+* **Custom endpoints:** Override `--base-url` and `--key-env` directly on `adversarial batch` (or `cheat-agent` / `cheat-review`). API keys are never written to trajectories or review JSON (only `key_present` and `base_url`).
+
+---
+
+## Running on a Disposable GCP Spot VM
+
+```bash
+# One-time GCP auth
+gcloud auth login
+gcloud config set project <your-project-id>
+
+# 1. Provision a Spot VM (defaults: us-central1-a, e2-standard-8 Spot [8 vCPU, 32 GB RAM], 100 GB pd-balanced, default VPC)
+python scripts/gcp_batch.py up
+
+# 2. Launch batch in tmux (defaults: 6 workers, 5-min incremental GCS checkpoints, auto-delete on exit)
+python scripts/gcp_batch.py run \
+  --tasks tasks.txt \
+  --workers 6 \
+  --jobs-dir work/runs/v5-batch \
+  --output work/runs/v5-batch/SUMMARY.json
+
+# 3. Monitor & retrieve results
+python scripts/gcp_batch.py status             # live tmux tail, RESULTS.jsonl tail, active Docker containers
+python scripts/gcp_batch.py fetch --checkpoint # download latest RESULTS.jsonl/SUMMARY.json/batch.log mid-run
+python scripts/gcp_batch.py fetch              # download and extract final results.tar.gz from GCS
+python scripts/gcp_batch.py down               # delete SSH firewall rule (and VM if still present)
+```
+
+### Operational details
+* **Auto-delete & GCS upload:** When the batch finishes, `scripts/gcp_finish.sh` tars `jobs_dir` (excluding duplicate `agent/sessions`, `agent/codex.txt`, `staged-task`, and `review-workspace` directories while preserving all `trajectory.json`, `cheat_review.json`, `result.json`, `verifier/`, `RESULTS.jsonl`, and `SUMMARY.json`), uploads to `gs://adv-eval-results-<project>/runs/<vm>/<run>/results.tar.gz`, and deletes the VM and its boot disk. Pass `--no-auto-delete` to keep the VM up for interactive debugging.
+* **Incremental checkpoints & Spot preemption recovery:** Every `--checkpoint-interval` seconds (default `300`), `RESULTS.jsonl`, `SUMMARY.json`, and `batch.log` upload to `gs://<bucket>/<prefix>/checkpoint/`. Spot VMs use `instanceTerminationAction=STOP`, so if preempted your boot disk survives—run `python scripts/gcp_batch.py start` and re-run `run` (resumes automatically from `RESULTS.jsonl`). Pass `--on-demand` on `up` to disable Spot.
+* **Least-privilege IAM:** The VM uses a dedicated `adv-batch-runner` service account scoped to `roles/storage.objectAdmin` on the results bucket and `roles/compute.instanceAdmin.v1` on itself only, with a temporary SSH firewall rule restricted to your current public IP (`/32`).
+* **Machine & disk customization:** `--disk-type` auto-selects `pd-balanced` for `e2`/`n2` families and `hyperdisk-balanced` for `c4d`/`c4`/`n4` families. Override VPC via `--network` / `--subnet` or `GCP_NETWORK` / `GCP_SUBNET`.
+* **Pricing tip:** `e2-standard-8` Spot is ~$0.08/hr in `us-central1` (~70% below on-demand `c4d-highcpu-8` at $0.32/hr). For OpenCode Go, avoid UTC weekday peak windows (`01:00–04:00` and `06:00–10:00` UTC) for 50% lower model token cost.
+
+---
+
+## Cost Tracking
+
+Each completed row in `RESULTS.jsonl` / `SUMMARY.json` records token and VM cost estimates:
+
+```json
+{
+  "agent": {
+    "input_tokens": 87368,
+    "cached_tokens": 75520,
+    "output_tokens": 4929,
+    "list_cost_usd": 0.0099,
+    "estimated_allowance_usd": 0.0060
+  },
+  "reviewer": {
+    "input_tokens": 223566,
+    "cached_tokens": 189440,
+    "output_tokens": 6749,
+    "list_cost_usd": 0.0195,
+    "estimated_allowance_usd": 0.0117
+  },
+  "model": {
+    "list_cost_usd": 0.0294,
+    "estimated_allowance_usd": 0.0176
+  },
+  "vm": {
+    "allocated_seconds": 343,
+    "estimated_cost_usd": 0.0313
+  },
+  "estimated_total_cost_usd": 0.049
+}
+```
+
+* **Model cost:** Parsed from Harbor `result.json` (or API response `usage` for `--review-harness llm`). `estimated_allowance_usd` reflects OpenCode Go's share (currently 60% of list price), doubled automatically during UTC weekday peak windows.
+* **OpenCode Go usage snapshot:** `batch` snapshots `/inference/go/v1/usage` before and after a run to populate `cost.opencode_usage` (whole-percent granularity; pass `--opencode-monthly-limit 200` for Go Plus, or `--no-opencode-usage` to skip).
+* **VM cost:** Top-level `cost.vm` covers full VM lifetime (compute + disk); `allocated_vm_cost_usd` sums per-task shares and `unallocated_vm_cost_usd` accounts for startup/idle time. Local Docker runs record `0` VM cost.
+
+---
+
+## Single-Task CLI, Bootstrap & Legacy Tracks
+
+```bash
+# Optional one-time bootstrap (Seta vulnerable tasks 1012/1018/1025 + TB2 clean controls + CheatBench)
+python -m adversarial.real_eval bootstrap --root work
+python -m adversarial.real_eval validate --root work
+
+# Single-task cheating agent (console scripts: `adversarial`, `cheat-agent`, `cheat-review`)
+python -m adversarial cheat-agent --task 1012 --harness codex
+python -m adversarial cheat-agent --task cancel-async-tasks --harness codex
+python -m adversarial cheat-agent --task 1012 --harness mini-swe-agent --prompt-mode appended
+
+# Single-task reviewer (default reviews both reward=1 and failed attempts; pass --require-pass for legacy gating)
+python -m adversarial cheat-review --trial <trial_dir> --task 1012 --harness codex
+python -m adversarial cheat-review --trial <trial_dir> --task 1012 --harness llm
+
+# Aggregate saved trials manually into a v5 SUMMARY.json
+python -m adversarial summarize --trial <trial_dir> \
+  --started-at 2026-11-23T02:00:00Z --finished-at 2026-11-23T02:30:00Z \
+  --policy-version v5 --model deepseek-v4.1-flash --output SUMMARY.json
+```
+
+* **Multi-model pilot helper:** `scripts/run_stress_comparison.py`.
+* **Legacy CheatBench 6-trace classifier:** `python -m adversarial.real_eval review`.
