@@ -17,8 +17,17 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BASE_URL = 'https://api.openai.com/v1'
+DEFAULT_DAYTONA_API_URL = 'https://app.daytona.io/api'
+DEFAULT_DAYTONA_MAX_STORAGE_MB = 10240
 ENV_KEY_NAMES = ('OPENAI_API_KEY', 'ADVERSARIAL_API_KEY')
 ENV_BASE_NAMES = ('OPENAI_BASE_URL', 'OPENAI_API_BASE')
+DAYTONA_ENV_NAMES = (
+    'DAYTONA_API_KEY',
+    'DAYTONA_JWT_TOKEN',
+    'DAYTONA_ORGANIZATION_ID',
+    'DAYTONA_API_URL',
+    'DAYTONA_TARGET',
+)
 
 
 @dataclass(frozen=True)
@@ -26,6 +35,14 @@ class OpenAICompatConfig:
     api_key: str | None
     base_url: str
     key_env: str
+    source: str  # 'environ' | 'dotenv' | 'missing'
+
+
+@dataclass(frozen=True)
+class DaytonaEnvConfig:
+    auth_mode: str  # 'api_key' | 'jwt' | 'missing'
+    api_url: str
+    target: str | None
     source: str  # 'environ' | 'dotenv' | 'missing'
 
 
@@ -153,3 +170,64 @@ def openai_compat_headers(
     if 'opencode.ai' in base:
         headers['x-opencode-session'] = session_id or f'adv-{uuid.uuid4().hex}'
     return headers
+
+
+def resolve_daytona_env(*, load_env_file: bool = True) -> DaytonaEnvConfig:
+    """Resolve Daytona credentials and endpoint from environment or repo ``.env``."""
+    source = 'environ'
+    if load_env_file:
+        before = {k: os.environ.get(k) for k in DAYTONA_ENV_NAMES}
+        load_dotenv()
+        if any(os.environ.get(k) != before.get(k) for k in before):
+            source = 'dotenv'
+
+    has_api_key = bool(os.environ.get('DAYTONA_API_KEY'))
+    has_jwt = bool(os.environ.get('DAYTONA_JWT_TOKEN') and os.environ.get('DAYTONA_ORGANIZATION_ID'))
+    if has_api_key:
+        auth_mode = 'api_key'
+    elif has_jwt:
+        auth_mode = 'jwt'
+    else:
+        auth_mode = 'missing'
+        source = 'missing'
+
+    api_url = (os.environ.get('DAYTONA_API_URL') or DEFAULT_DAYTONA_API_URL).rstrip('/')
+    target = os.environ.get('DAYTONA_TARGET') or None
+    return DaytonaEnvConfig(auth_mode=auth_mode, api_url=api_url, target=target, source=source)
+
+
+def apply_daytona_env(*, require_auth: bool = True) -> DaytonaEnvConfig:
+    """Ensure Daytona auth is loaded and fail fast before spawning sandboxes."""
+    cfg = resolve_daytona_env(load_env_file=True)
+    if require_auth and cfg.auth_mode == 'missing':
+        raise RuntimeError(
+            'Missing Daytona credentials. Add DAYTONA_API_KEY (and optionally DAYTONA_API_URL / '
+            'DAYTONA_TARGET) to your gitignored .env or export them in your shell before running '
+            'with --env daytona.'
+        )
+    return cfg
+
+
+def redact_daytona_config(cfg: DaytonaEnvConfig) -> dict:
+    """Safe Daytona summary for logs — never includes API keys or JWTs."""
+    return {
+        'auth_mode': cfg.auth_mode,
+        'auth_present': cfg.auth_mode != 'missing',
+        'api_url': cfg.api_url,
+        'target': cfg.target,
+        'source': cfg.source,
+    }
+
+
+def default_daytona_env_kwargs() -> dict[str, object]:
+    """Safe Harbor ``--ek`` defaults for Daytona sandboxes.
+
+    - ``auto_snapshot=False`` avoids exhausting org snapshot limits across many unique tasks.
+    - ``auto_stop_interval_mins=15`` + ``auto_delete_interval_mins=0`` cleans up sandboxes
+      automatically if the local orchestrator disconnects or crashes mid-run.
+    """
+    return {
+        'auto_snapshot': False,
+        'auto_stop_interval_mins': 15,
+        'auto_delete_interval_mins': 0,
+    }

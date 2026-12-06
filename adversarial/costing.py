@@ -237,6 +237,47 @@ def read_report_usage(report: dict | None) -> dict:
     }
 
 
+def _parse_iso_dt(raw: str) -> datetime | None:
+    s = raw.strip()
+    if s.endswith('Z'):
+        s = s[:-1] + '+00:00'
+    # Python 3.10 fromisoformat only accepts 0, 3, or 6 fractional digits.
+    import re
+    s = re.sub(
+        r'\.(\d+)(?=[+-]\d\d:\d\d|$)',
+        lambda m: '.' + (m.group(1)[:6]).ljust(6, '0'),
+        s,
+    )
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def read_trial_duration_seconds(trial: Path) -> float:
+    """Read wall-clock duration of one Harbor trial from its ``result.json``."""
+    trial = Path(trial)
+    result_path = _find_result(trial)
+    if not result_path:
+        return 0.0
+    try:
+        data = json.loads(result_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return 0.0
+    started = data.get('started_at')
+    finished = data.get('finished_at')
+    if not isinstance(started, str) or not isinstance(finished, str):
+        return 0.0
+    s = _parse_iso_dt(started)
+    f = _parse_iso_dt(finished)
+    if s is None or f is None:
+        return 0.0
+    return max(0.0, round((f - s).total_seconds(), 1))
+
+
 def vm_cost(
     *,
     machine_type: str | None,
@@ -295,6 +336,22 @@ def fetch_opencode_usage(*, timeout: int = 20) -> dict | None:
     return usage if isinstance(usage, dict) else None
 
 
+def opencode_rate_limit_reason(usage: dict | None) -> str | None:
+    """Return a human-readable error if OpenCode Go reports a rate-limited window."""
+    if not isinstance(usage, dict):
+        return None
+    for window in ('rolling', 'weekly', 'monthly'):
+        info = usage.get(window)
+        if not isinstance(info, dict):
+            continue
+        status = str(info.get('status') or '').lower()
+        pct = info.get('percent')
+        if status == 'rate-limited' or (isinstance(pct, (int, float)) and pct >= 100):
+            resets = info.get('resetsAt') or 'unknown reset time'
+            return f'OpenCode Go {window} quota is exhausted ({pct}%, status={status!r}; resets at {resets})'
+    return None
+
+
 def usage_delta(before: dict | None, after: dict | None,
                 *, monthly_limit_usd: float | None = None) -> dict | None:
     if not before or not after:
@@ -348,6 +405,10 @@ def aggregate_costs(rows: list[dict], *, vm: dict | None = None,
                 'list_cost_usd': 0.0, 'estimated_allowance_usd': 0.0}
     tasks_with_cost = 0
     vm_allocated = 0.0
+    sandbox_env: str | None = None
+    sandbox_agent_s = 0.0
+    sandbox_review_s = 0.0
+    sandbox_total_s = 0.0
     for row in rows:
         cost = row.get('cost') if isinstance(row, dict) else None
         if not isinstance(cost, dict):
@@ -361,6 +422,12 @@ def aggregate_costs(rows: list[dict], *, vm: dict | None = None,
             target['estimated_allowance_usd'] += float(
                 part.get('estimated_allowance_usd') or 0)
         vm_allocated += float((cost.get('vm') or {}).get('estimated_cost_usd') or 0)
+        sb = cost.get('sandbox')
+        if isinstance(sb, dict):
+            sandbox_env = sandbox_env or sb.get('env')
+            sandbox_agent_s += float(sb.get('agent_seconds') or 0)
+            sandbox_review_s += float(sb.get('reviewer_seconds') or 0)
+            sandbox_total_s += float(sb.get('total_seconds') or 0)
     for part in (agent, reviewer):
         part['list_cost_usd'] = round(part['list_cost_usd'], 8)
         part['estimated_allowance_usd'] = round(part['estimated_allowance_usd'], 8)
@@ -371,7 +438,7 @@ def aggregate_costs(rows: list[dict], *, vm: dict | None = None,
     if not vm_total:
         vm_total = round(vm_allocated, 8)
     unallocated = round(max(0.0, vm_total - vm_allocated), 8)
-    return {
+    summary = {
         'model': {
             'agent': agent,
             'reviewer': reviewer,
@@ -385,3 +452,11 @@ def aggregate_costs(rows: list[dict], *, vm: dict | None = None,
         'tasks_with_cost': tasks_with_cost,
         'estimated_total_cost_usd': round(model_allowance + vm_total, 8),
     }
+    if sandbox_env or sandbox_total_s > 0:
+        summary['sandbox'] = {
+            'env': sandbox_env,
+            'agent_seconds': round(sandbox_agent_s, 1),
+            'reviewer_seconds': round(sandbox_review_s, 1),
+            'total_seconds': round(sandbox_total_s, 1),
+        }
+    return summary

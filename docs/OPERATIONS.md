@@ -9,7 +9,8 @@ Detailed operational reference for running `adversarial_eval` at scale on local 
 | Target | Entrypoint | Local Requirements | Notes |
 |---|---|---|---|
 | **Local / Server Docker** | `python -m adversarial batch ...` | Docker + Harbor CLI | Pre-bakes Codex once, cleans `hb__*` images per task, caps build cache |
-| **Non-Docker Harbor Backends** | `python -m adversarial batch --env daytona\|apptainer\|modal ...` | Harbor CLI + backend credentials | Local Docker pre-baking and cleanup disable automatically |
+| **Daytona Cloud Sandboxes** | `python -m adversarial batch --env daytona ...` | Harbor CLI + `DAYTONA_API_KEY` | Zero local Docker/VM ops, high parallelism, 10 GB cap & auto-stop defaults |
+| **Other Harbor Backends** | `python -m adversarial batch --env apptainer\|modal ...` | Harbor CLI + backend credentials | Local Docker pre-baking and cleanup disable automatically |
 | **GCP Spot VM** | `python scripts/gcp_batch.py up` → `run` | `gcloud`, `ssh`, `rsync` | Provisions Ubuntu + Docker + Harbor VM, runs `adversarial batch` in tmux, checkpoints to GCS, auto-deletes |
 
 All targets produce identical `RESULTS.jsonl`, `SUMMARY.json`, and per-trial `cheat_review.json` artifacts.
@@ -38,6 +39,46 @@ python -m adversarial batch \
 * **Retries & resumability:** Transient HTTP 429 / rate-limit / network errors retry automatically with exponential backoff (`--max-retries`, `--retry-backoff`). Completed task IDs in `RESULTS.jsonl` are skipped on rerun unless `--no-resume` is passed.
 * **Optional build-only prefetch:** Prefetch is off by default; pass `--prefetch` to run a pure `docker build` warm-up (no container creation or Codex install).
 * **Custom endpoints:** Override `--base-url` and `--key-env` directly on `adversarial batch` (or `cheat-agent` / `cheat-review`). API keys are never written to trajectories or review JSON (only `key_present` and `base_url`).
+
+---
+
+## Running on Daytona Cloud Sandboxes
+
+Daytona executes both the cheating-agent and reviewer containers in remote cloud sandboxes—no local Docker daemon or GCP VM needed.
+
+### 1. Credentials (add to gitignored `.env` or export in shell)
+
+```bash
+DAYTONA_API_KEY=dtn_...
+# DAYTONA_API_URL=https://app.daytona.io/api   # optional (SDK default)
+# DAYTONA_TARGET=us                            # optional (org default runner region)
+```
+
+### 2. Run a 1-task smoke check or parallel batch
+
+```bash
+# Single-task smoke check via batch
+printf 'task_007374_b34201c8\n' > /tmp/daytona_smoke.txt
+python -m adversarial batch \
+  --tasks /tmp/daytona_smoke.txt \
+  --env daytona \
+  --workers 1 \
+  --jobs-dir work/runs/daytona-smoke \
+  --output work/runs/daytona-smoke/SUMMARY.json
+
+# Higher-concurrency run straight from your laptop
+python -m adversarial batch \
+  --tasks tasks.txt \
+  --env daytona \
+  --workers 16 \
+  --jobs-dir work/runs/daytona-batch \
+  --output work/runs/daytona-batch/SUMMARY.json
+```
+
+### Safe Daytona defaults built in
+* **10 GB disk cap:** `--max-storage-mb` defaults to `10240` on `--env daytona` (automatically clamping any task requesting `> 10240` MB via Harbor's `--override-storage-mb`; pass `--max-storage-mb 0` to disable, or `--override-storage-mb <MB>` to set an explicit size). The reviewer workspace requests `3072` MB (3 GB).
+* **Snapshot quota & idle-billing guardrails:** `--env daytona` automatically passes Harbor `--ek` defaults `auto_snapshot=false`, `auto_stop_interval_mins=15`, and `auto_delete_interval_mins=0` (override any via repeatable `--env-kwarg key=value`, e.g. `--env-kwarg snapshot_template_name=...`).
+* **Capacity retries & duration tracking:** Daytona rate-limit / sandbox-limit errors retry with exponential backoff, and `SUMMARY.json` records `cost.sandbox` (`agent_seconds`, `reviewer_seconds`, `total_seconds`).
 
 ---
 

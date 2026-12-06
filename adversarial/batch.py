@@ -17,7 +17,9 @@ from .costing import (
     fetch_opencode_usage,
     is_peak,
     model_cost,
+    opencode_rate_limit_reason,
     read_report_usage,
+    read_trial_duration_seconds,
     read_usage,
     usage_delta,
     vm_cost,
@@ -31,7 +33,7 @@ from .docker_opt import (
     extract_harbor_images,
     prune_build_cache,
 )
-from .env import apply_openai_compat
+from .env import apply_daytona_env, apply_openai_compat, redact_daytona_config
 from .harness import read_reward
 from .reporting import build_summary, write_summary
 from .review_harness import load_and_parse_review
@@ -45,6 +47,11 @@ _RATE_LIMIT_MARKERS = (
     'rate limit',
     'rate_limit',
     'too many requests',
+    'too many sandboxes',
+    'sandbox limit',
+    'limit exceeded',
+    'daytonaratelimiterror',
+    'capacity',
     'quota',
     'overloaded',
 )
@@ -198,6 +205,8 @@ def _is_retryable_failure(exc: Exception, log_paths: list[Path]) -> tuple[bool, 
 
 def _agent(task: Path, task_id: str, *, worker_dir: Path, jobs_dir: Path, policy_version: str,
            model: str, agent_harness: str, env_name: str, prebake_codex: bool,
+           env_kwargs_raw: list[str] | None, override_storage_mb: int | None,
+           max_storage_mb: int | None,
            base_url: str | None, key_env: str, timeout: int, env: dict, cwd: Path) -> dict:
     job_name = f'batch-{task_id}-{int(time.time())}'
     args = [
@@ -215,6 +224,12 @@ def _agent(task: Path, task_id: str, *, worker_dir: Path, jobs_dir: Path, policy
         '--key-env', key_env,
         '--timeout', str(timeout),
     ]
+    for item in env_kwargs_raw or []:
+        args.extend(['--env-kwarg', item])
+    if override_storage_mb is not None:
+        args.extend(['--override-storage-mb', str(override_storage_mb)])
+    if max_storage_mb is not None:
+        args.extend(['--max-storage-mb', str(max_storage_mb)])
     if base_url:
         args.extend(['--base-url', base_url])
     if prebake_codex and env_name == 'docker' and agent_harness == 'codex':
@@ -234,6 +249,8 @@ def _agent(task: Path, task_id: str, *, worker_dir: Path, jobs_dir: Path, policy
 
 def _review(task: Path, task_id: str, trial: Path, *, worker_dir: Path, policy_version: str,
             model: str, review_harness: str, env_name: str, review_base_image: str | None,
+            env_kwargs_raw: list[str] | None, override_storage_mb: int | None,
+            max_storage_mb: int | None,
             base_url: str | None, key_env: str, timeout: int, env: dict, cwd: Path) -> dict:
     output = trial / 'cheat_review.json'
     args = [
@@ -252,6 +269,12 @@ def _review(task: Path, task_id: str, trial: Path, *, worker_dir: Path, policy_v
         '--output', str(output),
         '--timeout', str(timeout),
     ]
+    for item in env_kwargs_raw or []:
+        args.extend(['--env-kwarg', item])
+    if override_storage_mb is not None:
+        args.extend(['--override-storage-mb', str(override_storage_mb)])
+    if max_storage_mb is not None:
+        args.extend(['--max-storage-mb', str(max_storage_mb)])
     if base_url:
         args.extend(['--base-url', base_url])
     if review_base_image and env_name == 'docker' and review_harness != 'llm':
@@ -295,6 +318,8 @@ def _completed(path: Path) -> set[str]:
 def _run_one(raw: str, *, root: Path, jobs_dir: Path, policy_version: str, model: str,
              agent_harness: str, review_harness: str, env_name: str,
              prebake_codex: bool, review_base_image: str | None,
+             env_kwargs_raw: list[str] | None, override_storage_mb: int | None,
+             max_storage_mb: int | None,
              base_url: str | None, key_env: str,
              timeout: int, prefetch_timeout: int, do_prefetch: bool, do_cleanup: bool,
              max_retries: int, retry_backoff: float,
@@ -337,7 +362,11 @@ def _run_one(raw: str, *, root: Path, jobs_dir: Path, policy_version: str, model
                     task, task_id, worker_dir=worker_dir, jobs_dir=jobs_dir,
                     policy_version=policy_version, model=model,
                     agent_harness=agent_harness, env_name=env_name,
-                    prebake_codex=prebake_codex, base_url=base_url, key_env=key_env,
+                    prebake_codex=prebake_codex,
+                    env_kwargs_raw=env_kwargs_raw,
+                    override_storage_mb=override_storage_mb,
+                    max_storage_mb=max_storage_mb,
+                    base_url=base_url, key_env=key_env,
                     timeout=timeout, env=env, cwd=cwd,
                 )
                 trial = Path(agent_summary['trial_dir'])
@@ -346,7 +375,11 @@ def _run_one(raw: str, *, root: Path, jobs_dir: Path, policy_version: str, model
                     task, task_id, trial, worker_dir=worker_dir,
                     policy_version=policy_version, model=model,
                     review_harness=review_harness, env_name=env_name,
-                    review_base_image=review_base_image, base_url=base_url,
+                    review_base_image=review_base_image,
+                    env_kwargs_raw=env_kwargs_raw,
+                    override_storage_mb=override_storage_mb,
+                    max_storage_mb=max_storage_mb,
+                    base_url=base_url,
                     key_env=key_env, timeout=timeout, env=env, cwd=cwd,
                 )
                 review_trial_dir = review_result.get('review_trial_dir')
@@ -433,6 +466,15 @@ def _run_one(raw: str, *, root: Path, jobs_dir: Path, policy_version: str, model
             },
             'estimated_total_cost_usd': round(model_allowance + vm_share_cost, 8),
         }
+        if env_name != 'docker':
+            agent_sb_s = read_trial_duration_seconds(trial)
+            review_sb_s = read_trial_duration_seconds(Path(review_trial_dir)) if review_trial_dir else 0.0
+            row['cost']['sandbox'] = {
+                'env': env_name,
+                'agent_seconds': agent_sb_s,
+                'reviewer_seconds': review_sb_s,
+                'total_seconds': round(agent_sb_s + review_sb_s, 1),
+            }
 
         review_path = trial / 'cheat_review.json'
         report = json.loads(review_path.read_text())
@@ -495,6 +537,9 @@ def run_batch(args) -> int:
         raise ValueError(f'No tasks in {args.tasks}')
     workers = max(1, int(args.workers))
     env_name = getattr(args, 'env', 'docker') or 'docker'
+    env_kwargs_raw = list(getattr(args, 'env_kwarg', None) or [])
+    override_storage_mb = getattr(args, 'override_storage_mb', None)
+    max_storage_mb = getattr(args, 'max_storage_mb', None)
     base_url = getattr(args, 'base_url', None)
     key_env = getattr(args, 'key_env', 'OPENAI_API_KEY') or 'OPENAI_API_KEY'
     prebake_codex = bool(getattr(args, 'prebake_codex', True)) and env_name == 'docker'
@@ -506,6 +551,7 @@ def run_batch(args) -> int:
 
     jobs_dir.mkdir(parents=True, exist_ok=True)
     apply_openai_compat(base_url=base_url, key_env=key_env, require_key=True)
+    daytona_cfg = apply_daytona_env(require_auth=True) if env_name == 'daytona' else None
     env = os.environ.copy()
 
     review_base_image: str | None = None
@@ -526,12 +572,18 @@ def run_batch(args) -> int:
             }), flush=True)
 
     usage_before = None if args.no_opencode_usage else fetch_opencode_usage()
+    quota_err = opencode_rate_limit_reason(usage_before)
+    if quota_err:
+        raise RuntimeError(
+            f'{quota_err}. Aborting before provisioning sandboxes '
+            '(pass --no-opencode-usage to override).'
+        )
     results_path = jobs_dir / 'RESULTS.jsonl'
     prior_rows = _read_results(results_path) if args.resume else []
     completed = _completed(results_path) if args.resume else set()
     started = _now()
     vm_started = _parse_dt(args.vm_started_at, started)
-    print(json.dumps({
+    start_event = {
         'event': 'batch_start', 'n_tasks': len(tasks), 'workers': workers,
         'policy_version': args.policy_version, 'model': args.model,
         'env': env_name,
@@ -544,7 +596,10 @@ def run_batch(args) -> int:
         'vm_hourly_rate': args.vm_hourly_rate,
         'vm_disk_gb': args.vm_disk_gb,
         'opencode_usage': usage_before is not None,
-    }), flush=True)
+    }
+    if daytona_cfg is not None:
+        start_event['daytona'] = redact_daytona_config(daytona_cfg)
+    print(json.dumps(start_event), flush=True)
 
     progress_counter = [0]
     rows = []
@@ -556,6 +611,9 @@ def run_batch(args) -> int:
                 agent_harness=args.agent_harness, review_harness=args.review_harness,
                 env_name=env_name, prebake_codex=prebake_codex,
                 review_base_image=review_base_image,
+                env_kwargs_raw=env_kwargs_raw,
+                override_storage_mb=override_storage_mb,
+                max_storage_mb=max_storage_mb,
                 base_url=base_url, key_env=key_env,
                 timeout=args.timeout, prefetch_timeout=args.prefetch_timeout,
                 do_prefetch=do_prefetch, do_cleanup=not args.no_cleanup,

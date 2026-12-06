@@ -293,6 +293,8 @@ def run_harbor_review(
     workspace_dir: Path,
     api_base: str | None = None,
     env_name: str = 'docker',
+    env_kwargs: dict | None = None,
+    override_storage_mb: int | None = None,
     dry_run: bool = False,
     timeout: int = 3600,
     job_name: str | None = None,
@@ -328,6 +330,8 @@ def run_harbor_review(
         dry_run=dry_run,
         timeout=timeout,
         agent_kwargs=agent_kwargs,
+        env_kwargs=env_kwargs,
+        override_storage_mb=override_storage_mb,
         skills=skills,
         policy_version=policy_version,
     )

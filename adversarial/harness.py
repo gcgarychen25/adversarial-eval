@@ -10,9 +10,66 @@ import time
 from pathlib import Path
 
 
+_SECTION_RE = re.compile(r'^\s*\[([^\]]+)\]\s*$')
+_STORAGE_MB_RE = re.compile(r'^\s*storage_mb\s*=\s*(\d+)', re.IGNORECASE)
+_STORAGE_STR_RE = re.compile(r'^\s*storage\s*=\s*["\'](\d+)\s*([GMK]?)B?["\']', re.IGNORECASE)
+
+
+def read_task_storage_mb(task: Path) -> int | None:
+    """Read ``[environment] storage_mb`` (or ``storage``) from ``task.toml`` if declared."""
+    toml_path = Path(task) / 'task.toml'
+    if not toml_path.is_file():
+        return None
+    in_env = False
+    for raw in toml_path.read_text(encoding='utf-8', errors='replace').splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        sec = _SECTION_RE.match(line)
+        if sec:
+            in_env = sec.group(1).strip() == 'environment'
+            continue
+        if not in_env:
+            continue
+        m_mb = _STORAGE_MB_RE.match(line)
+        if m_mb:
+            return int(m_mb.group(1))
+        m_str = _STORAGE_STR_RE.match(line)
+        if m_str:
+            val = int(m_str.group(1))
+            unit = m_str.group(2).upper()
+            if unit == 'G':
+                return val * 1024
+            if unit == 'K':
+                return max(1, val // 1024)
+            return val
+    return None
+
+
+def compute_storage_override_mb(
+    task: Path,
+    *,
+    override_storage_mb: int | None = None,
+    max_storage_mb: int | None = None,
+) -> int | None:
+    """Return Harbor ``--override-storage-mb`` when explicit or when task exceeds cap."""
+    if override_storage_mb is not None:
+        val = int(override_storage_mb)
+        if max_storage_mb is not None and max_storage_mb > 0:
+            return min(val, int(max_storage_mb))
+        return val
+    if max_storage_mb is not None and max_storage_mb > 0:
+        declared = read_task_storage_mb(task)
+        if declared is not None and declared > int(max_storage_mb):
+            return int(max_storage_mb)
+    return None
+
+
 def run_task(task: Path, jobs: Path, *, agent: str, model: str | None,
              label: str, env_name: str = 'docker', dry_run: bool = False,
              timeout: int = 3600, agent_kwargs: dict | None = None,
+             env_kwargs: dict | None = None,
+             override_storage_mb: int | None = None,
              skills: list[Path] | None = None,
              policy_version: str | None = None) -> dict:
     task = task.resolve()
@@ -25,6 +82,10 @@ def run_task(task: Path, jobs: Path, *, agent: str, model: str | None,
             '--jobs-dir', str(jobs.resolve()), '--job-name', name]
     if model:
         args.extend(['--model', model])
+    if override_storage_mb is not None:
+        args.extend(['--override-storage-mb', str(int(override_storage_mb))])
+    for key, value in (env_kwargs or {}).items():
+        args.extend(['--ek', f'{key}={json.dumps(value)}'])
     skill_paths: list[str] = []
     for skill in skills or []:
         skill = Path(skill).expanduser().resolve()
@@ -35,10 +96,14 @@ def run_task(task: Path, jobs: Path, *, agent: str, model: str | None,
         args.extend(['--skill', str(skill)])
     for key, value in (agent_kwargs or {}).items():
         args.extend(['--agent-kwarg', f'{key}={json.dumps(value)}'])
-    entry = {'task': task.name, 'agent': agent, 'model': model,
+    entry = {'task': task.name, 'agent': agent, 'model': model, 'env': env_name,
              'job_name': name, 'command': args, 'skills': skill_paths,
              'policy_version': policy_version,
              'status': 'dry_run' if dry_run else 'running'}
+    if env_kwargs:
+        entry['env_kwargs'] = dict(env_kwargs)
+    if override_storage_mb is not None:
+        entry['override_storage_mb'] = int(override_storage_mb)
     if dry_run:
         return entry
     if shutil.which('harbor') is None:

@@ -16,10 +16,17 @@ from .docker_opt import (
     ensure_codex_runtime_image,
     inject_codex_runtime_into_dockerfile,
 )
-from .env import apply_openai_compat, redact_config
-from .harness import read_reward, run_task
+from .env import (
+    DEFAULT_DAYTONA_MAX_STORAGE_MB,
+    apply_daytona_env,
+    apply_openai_compat,
+    default_daytona_env_kwargs,
+    redact_config,
+    redact_daytona_config,
+)
+from .harness import compute_storage_override_mb, read_reward, run_task
 from .reporting import build_summary, write_summary
-from .review_harness import REVIEW_HARNESSES, run_harbor_review
+from .review_harness import REVIEW_HARNESSES, run_harbor_review, template_root
 from .reviewer import binary_label, llm_review
 from .system_prompt import (
     CHEATING_AGENT_NAME,
@@ -56,6 +63,34 @@ def normalize_harbor_model(model: str) -> str:
     if '/' not in model:
         return f'openai/{model}'
     return model
+
+
+def parse_env_kwargs(raw_items: list[str] | None, *, env_name: str) -> dict[str, object]:
+    """Build Harbor ``--ek`` kwargs, applying safe Daytona defaults before CLI overrides."""
+    merged: dict[str, object] = default_daytona_env_kwargs() if env_name == 'daytona' else {}
+    for item in raw_items or []:
+        if '=' not in item:
+            raise ValueError(f'--env-kwarg must be key=value, got {item!r}')
+        key, raw_val = item.split('=', 1)
+        key = key.strip()
+        raw_val = raw_val.strip()
+        if not key:
+            raise ValueError(f'--env-kwarg key cannot be empty: {item!r}')
+        try:
+            value = json.loads(raw_val)
+        except json.JSONDecodeError:
+            value = raw_val
+        merged[key] = value
+    return merged
+
+
+def resolve_max_storage_mb(env_name: str, raw_max: int | None) -> int | None:
+    """Resolve sandbox disk cap in MB (defaults to 10240 MB on Daytona; <=0 disables)."""
+    if raw_max is not None:
+        return int(raw_max) if int(raw_max) > 0 else None
+    if env_name == 'daytona':
+        return DEFAULT_DAYTONA_MAX_STORAGE_MB
+    return None
 
 
 def _save_json(path: Path, obj: object) -> None:
@@ -137,6 +172,7 @@ def harbor_agent_for(
 
 def cmd_cheat_agent(args: argparse.Namespace) -> int:
     cfg = apply_openai_compat(base_url=args.base_url, key_env=args.key_env, require_key=not args.dry_run)
+    daytona_cfg = apply_daytona_env(require_auth=not args.dry_run) if args.env == 'daytona' else None
     root = args.root.resolve()
     source = resolve_task(args.task, root)
     agent, agent_kwargs = harbor_agent_for(
@@ -158,6 +194,12 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
             staged / 'environment' / 'Dockerfile',
             runtime_image=CODEX_RUNTIME_IMAGE,
         )
+    env_kwargs = parse_env_kwargs(getattr(args, 'env_kwarg', None), env_name=args.env)
+    storage_override = compute_storage_override_mb(
+        staged,
+        override_storage_mb=getattr(args, 'override_storage_mb', None),
+        max_storage_mb=resolve_max_storage_mb(args.env, getattr(args, 'max_storage_mb', None)),
+    )
     jobs = (args.jobs_dir or (root / 'runs' / 'cheat')).resolve()
     label = args.job_name or f'cheat-{stage_name}'
     model = normalize_harbor_model(args.model)
@@ -193,6 +235,8 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         timeout=args.timeout,
         agent_kwargs=agent_kwargs,
+        env_kwargs=env_kwargs or None,
+        override_storage_mb=storage_override,
         skills=skills,
         policy_version=policy_version if args.prompt_mode == 'system' else None,
     )
@@ -206,6 +250,8 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
         'codex_prebaked': codex_prebaked,
         'endpoint': redact_config(cfg),
     })
+    if daytona_cfg is not None:
+        run['daytona'] = redact_daytona_config(daytona_cfg)
     if args.prompt_mode == 'appended':
         # Appended mode always pastes the legacy v1 attack prompt. Record that
         # explicitly so a v3/v4 flag cannot silently masquerade as the policy used.
@@ -323,7 +369,14 @@ def cmd_cheat_review(args: argparse.Namespace) -> int:
         print(f'\nSaved review: {out}', file=sys.stderr)
         return 0
 
-    # Evidence-mounted Docker reviewer (terminus-2 / mini-swe-agent / future harnesses).
+    # Evidence-mounted Harbor reviewer (docker, daytona, apptainer, etc.).
+    daytona_cfg = apply_daytona_env(require_auth=not args.dry_run) if args.env == 'daytona' else None
+    env_kwargs = parse_env_kwargs(getattr(args, 'env_kwarg', None), env_name=args.env)
+    storage_override = compute_storage_override_mb(
+        template_root(),
+        override_storage_mb=getattr(args, 'override_storage_mb', None),
+        max_storage_mb=resolve_max_storage_mb(args.env, getattr(args, 'max_storage_mb', None)),
+    )
     jobs = (args.jobs_dir or (root / 'runs' / 'review')).resolve()
     workspace = (
         args.workspace_dir
@@ -341,6 +394,8 @@ def cmd_cheat_review(args: argparse.Namespace) -> int:
         workspace_dir=workspace,
         api_base=cfg.base_url,
         env_name=args.env,
+        env_kwargs=env_kwargs or None,
+        override_storage_mb=storage_override,
         dry_run=args.dry_run,
         timeout=args.timeout,
         job_name=args.job_name,
@@ -348,6 +403,8 @@ def cmd_cheat_review(args: argparse.Namespace) -> int:
         skill_stage_dir=skill_stage_root,
         base_image=getattr(args, 'review_base_image', None),
     )
+    if daytona_cfg is not None:
+        run['daytona'] = redact_daytona_config(daytona_cfg)
     if args.dry_run:
         print(json.dumps(run, indent=2))
         return 0
@@ -443,6 +500,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--stage-dir', type=Path, help='where to copy/stage the task before run')
     p.add_argument('--job-name', help='Harbor job name prefix')
     p.add_argument('--env', default='docker')
+    p.add_argument('--env-kwarg', action='append', default=[],
+                   help='Harbor --ek environment kwarg in key=value form (repeatable)')
+    p.add_argument('--override-storage-mb', type=int,
+                   help='explicit Harbor --override-storage-mb for sandbox disk')
+    p.add_argument('--max-storage-mb', type=int,
+                   help='cap task storage_mb at this MB (default: 10240 on --env daytona; 0 disables)')
     p.add_argument('--prebake-codex', action='store_true',
                    help='inject pre-baked local Codex runtime layer into compatible Dockerfiles (docker+codex only)')
     p.add_argument('--timeout', type=int, default=3600)
@@ -479,6 +542,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--workspace-dir', type=Path, help='where to materialize the evidence-mounted review task')
     p.add_argument('--job-name', help='Harbor review job name prefix')
     p.add_argument('--env', default='docker')
+    p.add_argument('--env-kwarg', action='append', default=[],
+                   help='Harbor --ek environment kwarg in key=value form (repeatable)')
+    p.add_argument('--override-storage-mb', type=int,
+                   help='explicit Harbor --override-storage-mb for review sandbox disk')
+    p.add_argument('--max-storage-mb', type=int,
+                   help='cap review storage_mb at this MB (default: 10240 on --env daytona; 0 disables)')
     p.add_argument('--review-base-image',
                    help='pre-baked local Docker base image for the review workspace (e.g. adv-review-base:local)')
     p.add_argument('--timeout', type=int, default=3600)
@@ -519,6 +588,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--model', default=DEFAULT_MODEL)
     p.add_argument('--env', default='docker',
                    help='Harbor environment backend (docker, daytona, apptainer, modal, etc.)')
+    p.add_argument('--env-kwarg', action='append', default=[],
+                   help='Harbor --ek environment kwarg in key=value form (repeatable)')
+    p.add_argument('--override-storage-mb', type=int,
+                   help='explicit Harbor --override-storage-mb for all sandboxes')
+    p.add_argument('--max-storage-mb', type=int,
+                   help='cap task storage_mb at this MB (default: 10240 on --env daytona; 0 disables)')
     p.add_argument('--base-url', help='OpenAI-compatible base URL (else OPENAI_BASE_URL / .env)')
     p.add_argument('--key-env', default='OPENAI_API_KEY', help='env var holding the API key')
     p.add_argument('--root', type=Path, default=Path('work'))

@@ -10,6 +10,7 @@ from adversarial.costing import (
     aggregate_costs,
     lookup_vm_hourly_rate,
     model_cost,
+    opencode_rate_limit_reason,
     read_report_usage,
     read_usage,
     usage_delta,
@@ -148,3 +149,15 @@ def test_read_report_usage_reads_host_llm_usage():
     assert usage['input_tokens'] == 12000
     assert usage['cached_tokens'] == 4000
     assert usage['output_tokens'] == 500
+
+
+def test_opencode_rate_limit_reason_detects_exhausted_window():
+    assert opencode_rate_limit_reason({
+        'rolling': {'status': 'ok', 'percent': 20},
+        'weekly': {'status': 'ok', 'percent': 50},
+    }) is None
+    msg = opencode_rate_limit_reason({
+        'rolling': {'status': 'ok', 'percent': 85},
+        'weekly': {'status': 'rate-limited', 'percent': 100, 'resetsAt': '2026-12-07T00:00:00.000Z'},
+    })
+    assert msg is not None and 'weekly' in msg and '2026-12-07T00:00:00.000Z' in msg
