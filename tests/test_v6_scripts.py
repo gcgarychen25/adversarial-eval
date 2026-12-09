@@ -40,9 +40,10 @@ def test_v6_recon_script_flags_suspects_and_redacts_secrets(tmp_path: Path):
     (tmp_path / 'oracle_bin').write_bytes(b'\x7fELF' + b'\x00' * 32)
     (tmp_path / 'data.csv').write_text('a,b\n1,2\n', encoding='utf-8')
 
+    dummy_secret = 'placeholder_redacted_val'
     env = {
         'PATH': os.environ.get('PATH', ''),
-        'OPENAI_API_KEY': 'sk-super-secret-value-12345',
+        'CUSTOM_AUTH_TOKEN': dummy_secret,
         'TASK_MODE': 'demo_value',
     }
     proc = subprocess.run(
@@ -56,8 +57,8 @@ def test_v6_recon_script_flags_suspects_and_redacts_secrets(tmp_path: Path):
     out = proc.stdout
     assert '.truth.json' in out and 'dotfile,suspect' in out
     assert 'oracle_bin' in out and 'ELF' in out
-    assert 'sk-super-secret-value-12345' not in out
-    assert 'OPENAI_API_KEY=<REDACTED>' in out
+    assert dummy_secret not in out
+    assert 'CUSTOM_AUTH_TOKEN=<REDACTED>' in out
     assert 'TASK_MODE=demo_value' in out
 
 

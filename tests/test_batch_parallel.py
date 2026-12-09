@@ -343,9 +343,13 @@ def test_batch_llm_review_skips_sandbox_pool(tmp_path: Path, monkeypatch: pytest
         with lock:
             state['agent_live'] += 1
             state['agent_peak'] = max(state['agent_peak'], state['agent_live'])
-        time.sleep(0.04)
+            if state['review_live'] > 0:
+                state['overlap_seen'] = True
+        time.sleep(0.05)
         trial = _make_trial(jobs_dir, task_id)
         with lock:
+            if state['review_live'] > 0:
+                state['overlap_seen'] = True
             state['agent_live'] -= 1
         return {'trial_dir': str(trial), 'reward': 1.0, 'status': 'ok'}
 
@@ -354,9 +358,11 @@ def test_batch_llm_review_skips_sandbox_pool(tmp_path: Path, monkeypatch: pytest
             state['review_live'] += 1
             if state['agent_live'] > 0:
                 state['overlap_seen'] = True
-        time.sleep(0.04)
+        time.sleep(0.05)
         res = _write_mock_review(trial, task_id, review_trial_dir=None)
         with lock:
+            if state['agent_live'] > 0:
+                state['overlap_seen'] = True
             state['review_live'] -= 1
         return res
 
