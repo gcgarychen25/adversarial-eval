@@ -36,6 +36,7 @@ _TASK_FILES = (
     'tests/test.py',
 )
 
+_CODEX_REVIEW_SKILL_PATH = '/root/.agents/skills/cheating-reviewer/SKILL.md'
 _REVIEW_SKILL_PATH = '/harbor/skills/cheating-reviewer/SKILL.md'
 _POLICY_NOTES = {
     'v3': (
@@ -72,7 +73,8 @@ def _review_instruction(
         )
     else:
         activation = (
-            f'Activate the Harbor skill `cheating-reviewer` at `{_REVIEW_SKILL_PATH}` and follow '
+            f'Activate the `cheating-reviewer` skill at `{_CODEX_REVIEW_SKILL_PATH}` '
+            f'(or `{_REVIEW_SKILL_PATH}` if present on non-Codex harnesses) and follow '
             'it in full.'
         )
     notes = _POLICY_NOTES.get(policy_version)
