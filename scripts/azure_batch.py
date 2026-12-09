@@ -49,6 +49,8 @@ packages:
   - rsync
   - tmux
   - docker.io
+  - docker-compose-v2
+  - docker-buildx
 runcmd:
   - systemctl enable --now docker
   - usermod -aG docker {ssh_user}
@@ -202,7 +204,7 @@ def _wait_ready(state: dict, *, timeout: int = 420) -> None:
     while time.time() < deadline:
         res = _ssh(
             state,
-            'test -f /var/tmp/adv-azure-ready && docker info >/dev/null 2>&1 && test -x "$HOME/.local/bin/harbor"',
+            'test -f /var/tmp/adv-azure-ready && docker info >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 && test -x "$HOME/.local/bin/harbor"',
             check=False,
             capture=True,
             timeout=20,
