@@ -231,3 +231,90 @@ def default_daytona_env_kwargs() -> dict[str, object]:
         'auto_stop_interval_mins': 15,
         'auto_delete_interval_mins': 0,
     }
+
+
+_STALE_DAYTONA_STATES = frozenset({
+    'building_snapshot',
+    'build_failed',
+    'error',
+    'creating',
+})
+
+
+def sweep_stale_daytona_sandboxes(
+    *,
+    min_age_minutes: float = 15.0,
+    delete_errored_immediately: bool = True,
+    timeout: float = 15.0,
+) -> dict[str, int]:
+    """Best-effort cleanup of orphaned Daytona sandboxes stuck in build/error states.
+
+    Harbor's 600s ``EnvironmentStartTimeoutError`` can abort before ``sandbox.delete()``
+    is called, leaving ``building_snapshot`` zombies that hold Tier-1 RAM/disk quota.
+    Uses stdlib ``urllib`` against Daytona's REST API so it needs no extra SDK deps.
+    """
+    import json
+    import urllib.error
+    import urllib.request
+    from datetime import datetime, timezone
+
+    cfg = resolve_daytona_env(load_env_file=True)
+    token = os.environ.get('DAYTONA_API_KEY') or os.environ.get('DAYTONA_JWT_TOKEN')
+    if cfg.auth_mode == 'missing' or not token:
+        return {'checked': 0, 'deleted': 0, 'errors': 0}
+
+    headers = {
+        'Authorization': f'Bearer {token}',
+        'Accept': 'application/json',
+        'User-Agent': 'adversarial-eval/0.1',
+    }
+    org_id = os.environ.get('DAYTONA_ORGANIZATION_ID')
+    if org_id:
+        headers['X-Daytona-Organization-ID'] = org_id
+
+    list_url = f'{cfg.api_url}/sandbox'
+    try:
+        req = urllib.request.Request(list_url, headers=headers, method='GET')
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode('utf-8', errors='replace'))
+    except Exception:
+        return {'checked': 0, 'deleted': 0, 'errors': 1}
+
+    items = payload if isinstance(payload, list) else (payload.get('items') or [])
+    now = datetime.now(timezone.utc)
+    deleted = 0
+    errors = 0
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        sb_id = item.get('id')
+        state = str(item.get('state') or '').lower()
+        if not sb_id or state not in _STALE_DAYTONA_STATES:
+            continue
+        is_failed = state in ('error', 'build_failed')
+        created_raw = item.get('createdAt') or item.get('created_at') or ''
+        age_min = 0.0
+        if created_raw:
+            try:
+                norm = str(created_raw).replace('Z', '+00:00')
+                dt = datetime.fromisoformat(norm)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                age_min = (now - dt.astimezone(timezone.utc)).total_seconds() / 60.0
+            except ValueError:
+                age_min = 0.0
+        if not (is_failed and delete_errored_immediately) and age_min < float(min_age_minutes):
+            continue
+        del_req = urllib.request.Request(f'{cfg.api_url}/sandbox/{sb_id}', headers=headers, method='DELETE')
+        try:
+            with urllib.request.urlopen(del_req, timeout=timeout):
+                deleted += 1
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            errors += 1
+        except Exception:
+            errors += 1
+
+    return {'checked': len(items), 'deleted': deleted, 'errors': errors}

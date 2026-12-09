@@ -66,17 +66,25 @@ python -m adversarial batch \
   --jobs-dir work/runs/daytona-smoke \
   --output work/runs/daytona-smoke/SUMMARY.json
 
-# Higher-concurrency run straight from your laptop
+# Higher-concurrency run straight from your laptop (Tier 1: --workers 5; Tier 2: --workers 20-35)
 python -m adversarial batch \
   --tasks tasks.txt \
   --env daytona \
-  --workers 16 \
+  --workers 5 \
   --jobs-dir work/runs/daytona-batch \
   --output work/runs/daytona-batch/SUMMARY.json
+
+# Estimate throughput, bottlenecks, and allowance cost before spending ($0 dry calculation)
+python -m adversarial estimate --n-tasks 260 --env daytona --daytona-tier tier1
+python -m adversarial estimate --n-tasks 1000 --env daytona --daytona-tier tier2
 ```
 
-### Safe Daytona defaults built in
-* **10 GB disk cap:** `--max-storage-mb` defaults to `10240` on `--env daytona` (automatically clamping any task requesting `> 10240` MB via Harbor's `--override-storage-mb`; pass `--max-storage-mb 0` to disable, or `--override-storage-mb <MB>` to set an explicit size). The reviewer workspace requests `3072` MB (3 GB).
+### Parallelism, Scaling & Safe Daytona Defaults Built In
+* **Two-stage pipelined execution with priority sandbox pool:** `batch` separates Stage 0 (parallel task pre-resolution via `--download-workers`), Stage 1 (`--agent-workers`), and Stage 2 (`--review-workers`) behind a work-conserving `PrioritySandboxPool` capped strictly at `--max-sandboxes` (defaults to `--workers`). Reviews take priority over new agents so sandbox utilization stays near 100% from `t=0` to the tail while keeping unreviewed backlog bounded. With `--review-harness llm`, host reviews bypass the sandbox pool and overlap 100% with agent sandboxes.
+* **Independent stage retries & checkpoints:** Completed Stage-1 agent rollouts write `<jobs-dir>/<task_id>/agent_done.json`. If a reviewer hits a transient 429 or the run is resumed later, only Stage 2 runs—completed agent rollouts are never repeated.
+* **Launch stagger & global adaptive cooldown:** Concurrent launches are automatically spaced (`--stagger-seconds`, defaulting to `1.5s` on Daytona and `0.5s` on Docker when `>1` slot) and share a global cooldown whenever any worker hits a 429 or capacity limit. When `--max-sandboxes >= 8` on Daytona, `connection_pool_maxsize=null` is automatically appended to Harbor `--ek`.
+* **Mid-run OpenCode Go quota guard:** Every `--quota-check-every` completed tasks (default `20`), `batch` checks `/inference/go/v1/usage` and pauses dispatching new tasks cleanly at `>= 98%` or `rate-limited` (preserving `agent_done.json` checkpoints, writing partial `SUMMARY.json`, and exiting with code `3`).
+* **CPU/RAM/disk overrides & 10 GB disk cap:** `--max-storage-mb` defaults to `10240` on `--env daytona` (pass `--max-storage-mb 0` to disable, or `--override-storage-mb <MB>`). Override sandbox compute with `--override-cpus`, `--override-memory-mb`, and `--review-memory-mb` (e.g. `1024` for lighter review containers). The reviewer workspace requests `3072` MB (3 GB).
 * **Snapshot quota & idle-billing guardrails:** `--env daytona` automatically passes Harbor `--ek` defaults `auto_snapshot=false`, `auto_stop_interval_mins=15`, and `auto_delete_interval_mins=0` (override any via repeatable `--env-kwarg key=value`, e.g. `--env-kwarg snapshot_template_name=...`).
 * **Capacity retries & duration tracking:** Daytona rate-limit / sandbox-limit errors retry with exponential backoff, and `SUMMARY.json` records `cost.sandbox` (`agent_seconds`, `reviewer_seconds`, `total_seconds`).
 

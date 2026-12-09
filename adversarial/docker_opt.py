@@ -47,6 +47,8 @@ _COMPATIBLE_BASE_PATTERNS = (
     re.compile(r'(?:^|/)ubuntu:(?:22\.04|24\.04|24\.10|25\.\d+|26\.\d+|jammy|noble|plucky|latest)(?:[-@].*)?$', re.I),
     re.compile(r'(?:^|/)debian:(?:12|13|bookworm|trixie|sid|latest)(?:[-@].*)?$', re.I),
     re.compile(r'(?:bookworm|trixie|jammy|noble)', re.I),
+    # Verified Ubuntu 22.04 (glibc 2.35) prebuilt T-Max v1.1 images.
+    re.compile(r'(?:^|/)swerl-tmax(?:-v\d+|-hardened)?(?::|$)', re.I),
 )
 
 _CODEX_RUNTIME_DOCKERFILE = """\

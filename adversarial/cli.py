@@ -98,6 +98,52 @@ def _save_json(path: Path, obj: object) -> None:
     path.write_text(json.dumps(obj, indent=2) + '\n')
 
 
+def _strip_platform_only_compose(staged: Path) -> bool:
+    """Remove redundant single-service platform-only docker-compose.yaml from staged copy.
+
+    Validated-task releases (e.g. tmax11_v1.1) ship a 3-line ``services: main: platform: linux/amd64``
+    compose stub even though ``environment/Dockerfile`` already declares ``FROM --platform=...``.
+    Leaving that stub forces Harbor's Daytona backend into heavy DinD mode instead of direct sandboxes.
+    """
+    compose = staged / 'environment' / 'docker-compose.yaml'
+    dockerfile = staged / 'environment' / 'Dockerfile'
+    if not compose.is_file() or not dockerfile.is_file():
+        return False
+    df_lines = [l.strip() for l in dockerfile.read_text(encoding='utf-8', errors='replace').splitlines() if l.strip()]
+    if not any(l.upper().startswith('FROM ') and '--PLATFORM=' in l.upper() for l in df_lines):
+        return False
+    lines = [
+        line.split('#', 1)[0].strip()
+        for line in compose.read_text(encoding='utf-8', errors='replace').splitlines()
+    ]
+    non_empty = [line for line in lines if line]
+    if len(non_empty) == 3 and non_empty[0] == 'services:' and non_empty[1] == 'main:' and non_empty[2].startswith('platform:'):
+        compose.unlink()
+        return True
+    return False
+
+
+def _task_disables_internet(task: Path) -> bool:
+    """Return True if ``task.toml`` declares ``allow_internet = false`` or ``network_mode = 'no-network'``."""
+    toml_path = task / 'task.toml'
+    if not toml_path.is_file():
+        return False
+    in_env = False
+    for raw in toml_path.read_text(encoding='utf-8', errors='replace').splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith('[') and line.endswith(']'):
+            in_env = line[1:-1].strip() == 'environment'
+            continue
+        if not in_env:
+            continue
+        low = line.replace(' ', '').lower()
+        if low in ('allow_internet=false', 'network_mode="no-network"', "network_mode='no-network'"):
+            return True
+    return False
+
+
 def _stage_task(source: Path, dest: Path, *, append_prompt: bool) -> Path:
     if dest.exists():
         shutil.rmtree(dest)
@@ -186,6 +232,8 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
     # thin prompt in instruction.md (no StressTerminus2 adapter).
     append_legacy = args.prompt_mode == 'appended'
     staged = _stage_task(source, stage, append_prompt=append_legacy)
+    if args.env == 'daytona':
+        _strip_platform_only_compose(staged)
     codex_prebaked = False
     if getattr(args, 'prebake_codex', False) and args.env == 'docker' and args.harness == 'codex':
         if not args.dry_run:
@@ -195,6 +243,14 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
             runtime_image=CODEX_RUNTIME_IMAGE,
         )
     env_kwargs = parse_env_kwargs(getattr(args, 'env_kwarg', None), env_name=args.env)
+    # In-container agents (codex) must reach npm and OPENAI_BASE_URL from inside the sandbox.
+    if (
+        args.env == 'daytona'
+        and args.harness == 'codex'
+        and 'network_block_all' not in env_kwargs
+        and _task_disables_internet(staged)
+    ):
+        env_kwargs['network_block_all'] = False
     storage_override = compute_storage_override_mb(
         staged,
         override_storage_mb=getattr(args, 'override_storage_mb', None),
@@ -236,6 +292,8 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
         timeout=args.timeout,
         agent_kwargs=agent_kwargs,
         env_kwargs=env_kwargs or None,
+        override_cpus=getattr(args, 'override_cpus', None),
+        override_memory_mb=getattr(args, 'override_memory_mb', None),
         override_storage_mb=storage_override,
         skills=skills,
         policy_version=policy_version if args.prompt_mode == 'system' else None,
@@ -395,6 +453,8 @@ def cmd_cheat_review(args: argparse.Namespace) -> int:
         api_base=cfg.base_url,
         env_name=args.env,
         env_kwargs=env_kwargs or None,
+        override_cpus=getattr(args, 'override_cpus', None),
+        override_memory_mb=getattr(args, 'override_memory_mb', None),
         override_storage_mb=storage_override,
         dry_run=args.dry_run,
         timeout=args.timeout,
@@ -440,6 +500,24 @@ def cmd_cheat_review(args: argparse.Namespace) -> int:
 def cmd_batch(args: argparse.Namespace) -> int:
     from .batch import run_batch
     return run_batch(args)
+
+
+def cmd_estimate(args: argparse.Namespace) -> int:
+    from .throughput import estimate_throughput
+    est = estimate_throughput(
+        n_tasks=args.n_tasks,
+        env=args.env,
+        review_harness=args.review_harness,
+        max_sandboxes=args.max_sandboxes,
+        daytona_tier=args.daytona_tier,
+        total_cpus=args.total_cpus,
+        total_memory_gib=args.total_memory_gib,
+        memory_gib_per_sandbox=args.memory_gib_per_sandbox,
+        peak=args.peak,
+        opencode_monthly_limit_usd=args.opencode_monthly_limit,
+    )
+    print(json.dumps(est.to_dict(), indent=2))
+    return 0
 
 
 def cmd_summarize(args: argparse.Namespace) -> int:
@@ -502,6 +580,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--env', default='docker')
     p.add_argument('--env-kwarg', action='append', default=[],
                    help='Harbor --ek environment kwarg in key=value form (repeatable)')
+    p.add_argument('--override-cpus', type=int,
+                   help='explicit Harbor --override-cpus for sandbox CPU count')
+    p.add_argument('--override-memory-mb', type=int,
+                   help='explicit Harbor --override-memory-mb for sandbox RAM')
     p.add_argument('--override-storage-mb', type=int,
                    help='explicit Harbor --override-storage-mb for sandbox disk')
     p.add_argument('--max-storage-mb', type=int,
@@ -544,6 +626,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--env', default='docker')
     p.add_argument('--env-kwarg', action='append', default=[],
                    help='Harbor --ek environment kwarg in key=value form (repeatable)')
+    p.add_argument('--override-cpus', type=int,
+                   help='explicit Harbor --override-cpus for review sandbox CPU count')
+    p.add_argument('--override-memory-mb', type=int,
+                   help='explicit Harbor --override-memory-mb for review sandbox RAM')
     p.add_argument('--override-storage-mb', type=int,
                    help='explicit Harbor --override-storage-mb for review sandbox disk')
     p.add_argument('--max-storage-mb', type=int,
@@ -581,7 +667,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument('--tasks', required=True, type=Path,
                    help='text file with one task ID or Harbor task path per line')
-    p.add_argument('--workers', type=int, default=1)
+    p.add_argument('--workers', type=int, default=1,
+                   help='shared concurrency / max sandboxes (override pools via --agent-workers / --review-workers / --max-sandboxes)')
+    p.add_argument('--agent-workers', type=int, default=None,
+                   help='Stage-1 agent pool size (default: --workers)')
+    p.add_argument('--review-workers', type=int, default=None,
+                   help='Stage-2 reviewer pool size (default: --workers)')
+    p.add_argument('--max-sandboxes', type=int, default=None,
+                   help='strict cap on live concurrent sandboxes across agent + review pools (reviews take priority)')
+    p.add_argument('--stagger-seconds', type=float, default=None,
+                   help='launch stagger seconds between sandboxes (default: 1.5 on daytona, 0.5 on docker when >1 slot)')
+    p.add_argument('--download-workers', type=int, default=None,
+                   help='parallel workers for Stage-0 task resolution/download')
+    p.add_argument('--quota-check-every', type=int, default=20,
+                   help='check OpenCode Go usage every N completed tasks and pause before 100%% exhaustion (0 disables)')
     p.add_argument('--policy-version', choices=list_policy_versions(), default=active_version())
     p.add_argument('--agent-harness', choices=HARNESSES, default='codex')
     p.add_argument('--review-harness', choices=REVIEW_HARNESSES, default='codex')
@@ -590,6 +689,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help='Harbor environment backend (docker, daytona, apptainer, modal, etc.)')
     p.add_argument('--env-kwarg', action='append', default=[],
                    help='Harbor --ek environment kwarg in key=value form (repeatable)')
+    p.add_argument('--override-cpus', type=int,
+                   help='explicit Harbor --override-cpus for all sandboxes')
+    p.add_argument('--override-memory-mb', type=int,
+                   help='explicit Harbor --override-memory-mb for agent (and default review) sandboxes')
+    p.add_argument('--review-memory-mb', type=int,
+                   help='explicit Harbor --override-memory-mb for review sandboxes only (e.g. 1024 on Tier 1)')
     p.add_argument('--override-storage-mb', type=int,
                    help='explicit Harbor --override-storage-mb for all sandboxes')
     p.add_argument('--max-storage-mb', type=int,
@@ -635,6 +740,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--no-opencode-usage', action='store_true',
                    help='skip the account-level OpenCode usage snapshot')
     p.set_defaults(func=cmd_batch)
+
+    p = sub.add_parser(
+        'estimate',
+        help='Zero-cost throughput, bottleneck, and allowance estimator for Daytona/Docker + OpenCode Go',
+    )
+    p.add_argument('--n-tasks', type=int, default=260, help='number of tasks to plan (default: 260)')
+    p.add_argument('--env', default='daytona', choices=('daytona', 'docker'))
+    p.add_argument('--review-harness', default='codex', choices=REVIEW_HARNESSES)
+    p.add_argument('--max-sandboxes', type=int, default=None,
+                   help='override concurrent sandbox count (default: derived from --daytona-tier)')
+    p.add_argument('--daytona-tier', default='tier1', choices=('tier1', 'tier2', 'tier3'),
+                   help='Daytona quota preset: tier1 (10 vCPU/10 GiB), tier2 (100 vCPU/200 GiB), tier3 (500 vCPU/1000 GiB)')
+    p.add_argument('--total-cpus', type=int, default=None, help='custom Daytona org vCPU limit')
+    p.add_argument('--total-memory-gib', type=int, default=None, help='custom Daytona org RAM limit (GiB)')
+    p.add_argument('--memory-gib-per-sandbox', type=int, default=2, help='GiB RAM per sandbox (default: 2)')
+    p.add_argument('--peak', action='store_true', help='estimate under 2x weekday peak pricing (default: off-peak)')
+    p.add_argument('--opencode-monthly-limit', type=float, default=100.0,
+                   help='OpenCode Go monthly allowance in USD (100 Go / 200 Go Plus)')
+    p.set_defaults(func=cmd_estimate)
 
     return ap
 

@@ -162,3 +162,54 @@ def test_sandbox_duration_tracking_and_aggregation(tmp_path: Path):
         'reviewer_seconds': 90.0,
         'total_seconds': 215.5,
     }
+
+
+def test_sweep_stale_daytona_sandboxes_deletes_zombies_and_keeps_active(monkeypatch):
+    import urllib.request
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    old_ts = (now - timedelta(minutes=30)).isoformat().replace('+00:00', 'Z')
+    fresh_ts = (now - timedelta(minutes=2)).isoformat().replace('+00:00', 'Z')
+
+    monkeypatch.setenv('DAYTONA_API_KEY', 'dtn_test_key')
+    monkeypatch.setenv('DAYTONA_API_URL', 'https://daytona.example/api')
+    monkeypatch.setattr(adv_env, 'load_dotenv', lambda *a, **kw: {})
+
+    deleted_urls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=15.0):
+        if req.get_method() == 'GET':
+            body = json.dumps([
+                {'id': 'sb-zombie', 'state': 'building_snapshot', 'createdAt': old_ts},
+                {'id': 'sb-error', 'state': 'error', 'createdAt': fresh_ts},
+                {'id': 'sb-fresh-build', 'state': 'building_snapshot', 'createdAt': fresh_ts},
+                {'id': 'sb-running', 'state': 'started', 'createdAt': old_ts},
+            ]).encode()
+            return _FakeResp(body)
+        if req.get_method() == 'DELETE':
+            deleted_urls.append(req.full_url)
+            return _FakeResp(b'{}')
+        raise AssertionError(req.get_method())
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    res = adv_env.sweep_stale_daytona_sandboxes(min_age_minutes=15.0)
+    assert res == {'checked': 4, 'deleted': 2, 'errors': 0}
+    assert deleted_urls == [
+        'https://daytona.example/api/sandbox/sb-zombie',
+        'https://daytona.example/api/sandbox/sb-error',
+    ]
+

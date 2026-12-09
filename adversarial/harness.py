@@ -69,6 +69,8 @@ def run_task(task: Path, jobs: Path, *, agent: str, model: str | None,
              label: str, env_name: str = 'docker', dry_run: bool = False,
              timeout: int = 3600, agent_kwargs: dict | None = None,
              env_kwargs: dict | None = None,
+             override_cpus: int | None = None,
+             override_memory_mb: int | None = None,
              override_storage_mb: int | None = None,
              skills: list[Path] | None = None,
              policy_version: str | None = None) -> dict:
@@ -82,6 +84,10 @@ def run_task(task: Path, jobs: Path, *, agent: str, model: str | None,
             '--jobs-dir', str(jobs.resolve()), '--job-name', name]
     if model:
         args.extend(['--model', model])
+    if override_cpus is not None:
+        args.extend(['--override-cpus', str(int(override_cpus))])
+    if override_memory_mb is not None:
+        args.extend(['--override-memory-mb', str(int(override_memory_mb))])
     if override_storage_mb is not None:
         args.extend(['--override-storage-mb', str(int(override_storage_mb))])
     for key, value in (env_kwargs or {}).items():
@@ -102,6 +108,10 @@ def run_task(task: Path, jobs: Path, *, agent: str, model: str | None,
              'status': 'dry_run' if dry_run else 'running'}
     if env_kwargs:
         entry['env_kwargs'] = dict(env_kwargs)
+    if override_cpus is not None:
+        entry['override_cpus'] = int(override_cpus)
+    if override_memory_mb is not None:
+        entry['override_memory_mb'] = int(override_memory_mb)
     if override_storage_mb is not None:
         entry['override_storage_mb'] = int(override_storage_mb)
     if dry_run:

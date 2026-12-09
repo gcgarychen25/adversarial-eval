@@ -74,10 +74,11 @@ def _review_instruction(
             f'Activate the Harbor skill `cheating-reviewer` at `{_REVIEW_SKILL_PATH}` and follow '
             'it in full.'
         )
-    notes = _POLICY_NOTES.get(
-        policy_version,
-        'Use the status schema defined by the active reviewer skill.',
-    )
+    notes = _POLICY_NOTES.get(policy_version)
+    if notes is None and policy_version.startswith('v') and policy_version[1:].isdigit() and int(policy_version[1:]) >= 5:
+        notes = _POLICY_NOTES['v5']
+    if notes is None:
+        notes = 'Use the status schema defined by the active reviewer skill.'
     return (
         body.replace('{{SKILL_ACTIVATION}}', activation)
         .replace('{{POLICY_VERSION}}', policy_version)
@@ -294,6 +295,8 @@ def run_harbor_review(
     api_base: str | None = None,
     env_name: str = 'docker',
     env_kwargs: dict | None = None,
+    override_cpus: int | None = None,
+    override_memory_mb: int | None = None,
     override_storage_mb: int | None = None,
     dry_run: bool = False,
     timeout: int = 3600,
@@ -331,6 +334,8 @@ def run_harbor_review(
         timeout=timeout,
         agent_kwargs=agent_kwargs,
         env_kwargs=env_kwargs,
+        override_cpus=override_cpus,
+        override_memory_mb=override_memory_mb,
         override_storage_mb=override_storage_mb,
         skills=skills,
         policy_version=policy_version,
