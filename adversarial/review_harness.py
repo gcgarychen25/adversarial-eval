@@ -30,6 +30,7 @@ _REDUNDANT_WITH_TRAJECTORY_DIRS = {'sessions'}
 _TASK_FILES = (
     'instruction.md',
     'task.toml',
+    'setup.sh',
     'tests/test_outputs.py',
     'tests/test.sh',
     'tests/test.py',
