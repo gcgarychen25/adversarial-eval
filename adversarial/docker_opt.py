@@ -21,7 +21,9 @@ REVIEW_BASE_IMAGE = 'adv-review-base:local'
 PROTECTED_IMAGES = frozenset({CODEX_RUNTIME_IMAGE, REVIEW_BASE_IMAGE})
 
 _PREBAKE_MARKER = '# adversarial-eval prebaked codex runtime'
-_HB_IMAGE_RE = re.compile(r'\bhb__[a-zA-Z0-9._-]+\b')
+_HB_IMAGE_RE = re.compile(r'\b(?:hb|staged-task|review-workspace)__[a-zA-Z0-9._-]+\b')
+_EPHEMERAL_PREFIXES = ('hb__', 'staged-task__', 'review-workspace__')
+_TASK_BASE_REPO_RE = re.compile(r'(?:^|/)swerl-tmax(?:-v\d+|-hardened)?$', re.I)
 _FROM_RE = re.compile(r'^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)', re.IGNORECASE)
 _CLEANUP_LOCK = threading.Lock()
 _PREBAKE_LOCK = threading.Lock()
@@ -358,17 +360,29 @@ def cleanup_task_docker(
             if full_ref in in_use_images or repo in in_use_images or img_id in in_use_images:
                 continue
             should_remove = repo.startswith(legacy_prefix) or repo in targets
-            if not should_remove and sweep_stale_hb_minutes is not None and repo.startswith('hb__'):
-                if sweep_stale_hb_minutes <= 0:
-                    should_remove = True
-                else:
-                    created = _parse_docker_created(created_raw)
-                    if created is not None and (now - created).total_seconds() >= sweep_stale_hb_minutes * 60:
+            force_rm = True
+            if not should_remove and sweep_stale_hb_minutes is not None:
+                is_ephemeral = repo.startswith(_EPHEMERAL_PREFIXES) or full_ref == '<none>:<none>'
+                is_task_base = bool(_TASK_BASE_REPO_RE.search(repo))
+                if is_ephemeral:
+                    if sweep_stale_hb_minutes <= 0:
                         should_remove = True
+                    else:
+                        created = _parse_docker_created(created_raw)
+                        if created is not None and (now - created).total_seconds() >= sweep_stale_hb_minutes * 60:
+                            should_remove = True
+                elif is_task_base:
+                    # Pulled per-task base images (~1 GB each) have old registry CreatedAt
+                    # timestamps; remove only when unreferenced (no -f so active builds/containers are safe).
+                    should_remove = True
+                    force_rm = False
             if should_remove and img_id not in seen_ids:
                 seen_ids.add(img_id)
+                cmd = ['docker', 'rmi'] + (['-f'] if force_rm else []) + [
+                    full_ref if full_ref != '<none>:<none>' else img_id,
+                ]
                 proc = subprocess.run(
-                    ['docker', 'rmi', '-f', full_ref if full_ref != '<none>:<none>' else img_id],
+                    cmd,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,

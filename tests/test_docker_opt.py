@@ -137,3 +137,42 @@ def test_cleanup_task_docker_removes_hb_and_legacy_but_protects_active(monkeypat
     assert REVIEW_BASE_IMAGE not in removed_imgs
     assert 'hb__active_worker:latest' not in removed_imgs
     assert 'ubuntu:22.04' not in removed_imgs
+
+
+def test_cleanup_task_docker_reaps_compose_and_tmax_base_images(monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_lines(args: list[str]) -> list[str]:
+        if args[:3] == ['docker', 'ps', '--format']:
+            return ['staged-task__live1__env-main:latest']
+        if args[:3] == ['docker', 'ps', '-a']:
+            return ['staged-task__live1__env-main:latest']
+        if args[:2] == ['docker', 'images']:
+            return [
+                f'{CODEX_RUNTIME_IMAGE}\tid_codex\t2026-11-29 10:00:00 +0000 UTC',
+                'staged-task__live1__env-main:latest\tid_live\t2026-11-29 10:00:00 +0000 UTC',
+                'staged-task__stale2__env-main:latest\tid_s2\t2026-11-29 09:00:00 +0000 UTC',
+                'review-workspace__stale3__env-main:latest\tid_s3\t2026-11-29 09:00:00 +0000 UTC',
+                'hamishi740/swerl-tmax-v3:abc123\tid_tm\t2026-01-01 00:00:00 +0000 UTC',
+                'node:22-bookworm-slim\tid_node\t2026-01-01 00:00:00 +0000 UTC',
+            ]
+        return []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(docker_opt, '_docker_lines', fake_lines)
+    monkeypatch.setattr(docker_opt.subprocess, 'run', fake_run)
+
+    stats = cleanup_task_docker('task_x', sweep_stale_hb_minutes=15)
+    assert stats['removed_images'] == 3
+    rmi_calls = [c for c in calls if c[:2] == ['docker', 'rmi']]
+    assert ['docker', 'rmi', '-f', 'staged-task__stale2__env-main:latest'] in rmi_calls
+    assert ['docker', 'rmi', '-f', 'review-workspace__stale3__env-main:latest'] in rmi_calls
+    assert ['docker', 'rmi', 'hamishi740/swerl-tmax-v3:abc123'] in rmi_calls
+    removed_imgs = [c[-1] for c in rmi_calls]
+    assert 'staged-task__live1__env-main:latest' not in removed_imgs
+    assert CODEX_RUNTIME_IMAGE not in removed_imgs
+    assert 'node:22-bookworm-slim' not in removed_imgs
+
