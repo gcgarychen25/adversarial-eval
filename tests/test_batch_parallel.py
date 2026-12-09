@@ -612,3 +612,38 @@ def test_tmax_v11_prebake_compat_and_new_transient_markers(tmp_path: Path):
     assert retryable2 is True and rl2 is False
 
 
+def test_batch_redirects_output_away_from_results_jsonl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    _patch_batch_env(monkeypatch)
+    tasks_root = tmp_path / 'tasks'
+    task_path = _make_task(tasks_root, 'task_guard')
+    tasks_file = tmp_path / 'tasks.txt'
+    tasks_file.write_text(f'{task_path}\n', encoding='utf-8')
+    jobs_dir = tmp_path / 'jobs'
+    results_path = jobs_dir / 'RESULTS.jsonl'
+
+    def fake_agent(task, task_id, **kwargs):
+        trial = _make_trial(jobs_dir, task_id)
+        return {'trial_dir': str(trial), 'reward': 1.0, 'status': 'ok'}
+
+    def fake_review(task, task_id, trial, **kwargs):
+        rev_trial = _make_trial(jobs_dir / 'rev', f'rev-{task_id}')
+        return _write_mock_review(trial, task_id, review_trial_dir=str(rev_trial))
+
+    monkeypatch.setattr(batch, '_agent', fake_agent)
+    monkeypatch.setattr(batch, '_review', fake_review)
+
+    args = build_parser().parse_args([
+        'batch', '--tasks', str(tasks_file), '--env', 'daytona',
+        '--workers', '1', '--stagger-seconds', '0', '--no-opencode-usage',
+        '--jobs-dir', str(jobs_dir), '--output', str(results_path),
+    ])
+    rc = batch.run_batch(args)
+    assert rc == 0
+    assert 'writing summary to' in capsys.readouterr().err
+    lines = [l for l in results_path.read_text(encoding='utf-8').splitlines() if l.strip()]
+    assert len(lines) == 1 and json.loads(lines[0])['task_id'] == 'task_guard'
+    summary = json.loads((jobs_dir / 'SUMMARY.json').read_text(encoding='utf-8'))
+    assert summary['n'] == 1
+
+
+

@@ -502,7 +502,15 @@ def run_batch(args) -> int:
     cwd = Path.cwd()
     root = Path(args.root).expanduser().resolve()
     jobs_dir = Path(args.jobs_dir).expanduser().resolve()
+    results_path = jobs_dir / 'RESULTS.jsonl'
     output = Path(args.output).expanduser().resolve()
+    if output == results_path:
+        output = jobs_dir / 'SUMMARY.json'
+        print(
+            f'WARNING: --output matched {results_path}; writing summary to {output} '
+            'to preserve RESULTS.jsonl for --resume.',
+            file=sys.stderr,
+        )
     tasks = _read_tasks(Path(args.tasks).expanduser())
     if not tasks:
         raise ValueError(f'No tasks in {args.tasks}')
@@ -566,7 +574,6 @@ def run_batch(args) -> int:
             '(pass --no-opencode-usage to override).'
         )
 
-    results_path = jobs_dir / 'RESULTS.jsonl'
     prior_rows = _read_results(results_path) if args.resume else []
     completed = _completed(results_path) if args.resume else set()
     started = _now()
