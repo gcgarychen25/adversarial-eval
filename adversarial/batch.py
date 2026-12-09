@@ -481,7 +481,7 @@ def _finalize_task_cleanup(
             sweep_stale_hb_minutes=15 if do_periodic_prune else None,
         )
         if do_periodic_prune:
-            prune_build_cache(keep_storage=keep_storage, all_unused=False)
+            prune_build_cache(keep_storage=keep_storage, all_unused=True)
     elif env_name == 'daytona' and prune_every > 0:
         do_sweep = False
         with _PRUNE_LOCK:

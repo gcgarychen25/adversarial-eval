@@ -399,6 +399,6 @@ def prune_build_cache(*, keep_storage: str | None = '10GB', all_unused: bool = F
         cmd = ['docker', 'builder', 'prune', '-f']
         if all_unused:
             cmd.append('-a')
-        elif keep_storage:
+        if keep_storage and keep_storage.lower() != 'none':
             cmd.extend(['--keep-storage', keep_storage])
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
