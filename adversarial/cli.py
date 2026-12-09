@@ -144,6 +144,41 @@ def _task_disables_internet(task: Path) -> bool:
     return False
 
 
+def _enable_staged_internet_for_codex(staged: Path) -> bool:
+    """Allow outbound HTTPS on staged copies of ``allow_internet = false`` tasks for in-container Codex.
+
+    Codex runs inside the container and must reach ``OPENAI_BASE_URL`` (and fallback npm).
+    Never mutates the original source task directory — only the disposable staged copy.
+    """
+    toml_path = staged / 'task.toml'
+    if not toml_path.is_file() or not _task_disables_internet(staged):
+        return False
+    lines = toml_path.read_text(encoding='utf-8', errors='replace').splitlines()
+    out: list[str] = []
+    in_env = False
+    changed = False
+    for raw in lines:
+        stripped = raw.split('#', 1)[0].strip()
+        if stripped.startswith('[') and stripped.endswith(']'):
+            in_env = stripped[1:-1].strip() == 'environment'
+            out.append(raw)
+            continue
+        if in_env:
+            low = stripped.replace(' ', '').lower()
+            if low == 'allow_internet=false':
+                out.append('allow_internet = true  # staged override for in-container codex')
+                changed = True
+                continue
+            if low in ('network_mode="no-network"', "network_mode='no-network'"):
+                out.append('network_mode = "public"  # staged override for in-container codex')
+                changed = True
+                continue
+        out.append(raw)
+    if changed:
+        toml_path.write_text('\n'.join(out) + '\n', encoding='utf-8')
+    return changed
+
+
 def _stage_task(source: Path, dest: Path, *, append_prompt: bool) -> Path:
     if dest.exists():
         shutil.rmtree(dest)
@@ -234,6 +269,8 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
     staged = _stage_task(source, stage, append_prompt=append_legacy)
     if args.env == 'daytona':
         _strip_platform_only_compose(staged)
+    elif args.env == 'docker' and args.harness == 'codex':
+        _enable_staged_internet_for_codex(staged)
     codex_prebaked = False
     if getattr(args, 'prebake_codex', False) and args.env == 'docker' and args.harness == 'codex':
         if not args.dry_run:

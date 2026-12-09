@@ -577,6 +577,18 @@ def test_daytona_staging_strips_platform_stub_and_enables_codex_network(tmp_path
     assert out['env_kwargs']['network_block_all'] is False
     assert 'network_block_all=false' in out['command']
 
+    # On Docker, staged copy overrides allow_internet=false -> true while source stays untouched.
+    staged_docker = tmp_path / 'staged-docker'
+    rc_dk = cli_main([
+        'cheat-agent', '--task', str(task), '--harness', 'codex', '--env', 'docker',
+        '--jobs-dir', str(tmp_path / 'jobs-dk'), '--stage-dir', str(staged_docker),
+        '--skill-stage-dir', str(tmp_path / 'skills-dk'), '--dry-run',
+    ])
+    assert rc_dk == 0
+    _ = capsys.readouterr()
+    assert 'allow_internet = true' in (staged_docker / 'task.toml').read_text(encoding='utf-8')
+    assert 'allow_internet = false' in (task / 'task.toml').read_text(encoding='utf-8')
+
 
 def test_tmax_v11_prebake_compat_and_new_transient_markers(tmp_path: Path):
     from adversarial.docker_opt import is_codex_prebake_compatible
