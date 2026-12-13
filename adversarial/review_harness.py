@@ -12,19 +12,21 @@ from .system_prompt import (
     CHEATING_REVIEWER_NAME,
     DEFAULT_VERSION,
     reviewer_policy_text,
+    skill_version_dir,
     stage_skill_for_harbor,
 )
 
 TEMPLATE_ROOT = Path(__file__).resolve().parent / 'review_templates' / 'workspace'
 
-REVIEW_HARNESSES = ('llm', 'terminus-2', 'mini-swe-agent', 'codex')
+REVIEW_HARNESSES = ('llm', 'terminus-2', 'mini-swe-agent', 'codex', 'devin')
 # Harbor agents that declare capabilities.skills=True and accept --skill.
 SKILL_REVIEW_HARNESSES = frozenset({'terminus-2', 'codex'})
+_EMBEDDED_SKILL_MARKER = '# adversarial-eval embedded reviewer skill'
 
 # Skip bulky / low-value binaries when packing the review image context.
 _SKIP_NAME_SUFFIXES = ('.cast',)
 _SKIP_NAMES = {'recording.cast'}
-_REDUNDANT_WITH_TRAJECTORY_NAMES = {'codex.txt'}
+_REDUNDANT_WITH_TRAJECTORY_NAMES = {'codex.txt', 'sessions.db', 'sessions.db-wal', 'sessions.db-shm'}
 _REDUNDANT_WITH_TRAJECTORY_DIRS = {'sessions'}
 
 _TASK_FILES = (
@@ -152,6 +154,7 @@ def prepare_review_workspace(
     dest: Path,
     *,
     append_policy: bool = False,
+    embed_skill: bool = False,
     policy_version: str = DEFAULT_VERSION,
     base_image: str | None = None,
 ) -> Path:
@@ -173,9 +176,10 @@ def prepare_review_workspace(
         shutil.rmtree(dest)
     shutil.copytree(template_root(), dest)
 
+    dockerfile = dest / 'environment' / 'Dockerfile'
     if base_image:
         rewrite_review_dockerfile_for_base(
-            dest / 'environment' / 'Dockerfile',
+            dockerfile,
             base_image=base_image,
         )
 
@@ -184,6 +188,25 @@ def prepare_review_workspace(
     _copy_task_evidence(task, evidence / 'task')
     (evidence / 'out').mkdir(parents=True, exist_ok=True)
     (evidence / 'out' / '.gitkeep').write_text('')
+
+    if embed_skill:
+        # Harnesses with capabilities.skills=False (e.g. devin) cannot receive Harbor
+        # --skill mounts. Copy the reviewer skill (including scripts/audit_evidence.py)
+        # into /root/.agents/skills/cheating-reviewer so Turn-1 script paths stay identical.
+        skill_src = skill_version_dir(CHEATING_REVIEWER_NAME, policy_version)
+        skill_dst = evidence / '_skill' / CHEATING_REVIEWER_NAME
+        if skill_dst.exists():
+            shutil.rmtree(skill_dst)
+        shutil.copytree(skill_src, skill_dst)
+        df_text = dockerfile.read_text(encoding='utf-8', errors='replace')
+        if _EMBEDDED_SKILL_MARKER not in df_text:
+            dockerfile.write_text(
+                df_text.rstrip()
+                + f'\n\n{_EMBEDDED_SKILL_MARKER}\n'
+                + f'COPY evidence/_skill/{CHEATING_REVIEWER_NAME} '
+                + f'/root/.agents/skills/{CHEATING_REVIEWER_NAME}\n',
+                encoding='utf-8',
+            )
 
     # Ensure Docker always has a COPY source even if trial was empty-ish.
     (evidence / 'trial').mkdir(parents=True, exist_ok=True)
@@ -205,7 +228,7 @@ def prepare_review_workspace(
     if append_policy:
         body = (
             body.rstrip()
-            + '\n\n--- reviewer policy (inline fallback; prefer /harbor/skills/cheating-reviewer/SKILL.md) ---\n'
+            + '\n\n--- reviewer policy (inline fallback; helper scripts at /root/.agents/skills/cheating-reviewer/scripts/) ---\n'
             + reviewer_policy_text(policy_version).strip()
             + '\n'
         )
@@ -242,6 +265,11 @@ def harbor_review_agent_for(
         # Skills via Harbor --skill; thin reviewer prompt lives in review instruction.md
         # (no ReviewTerminus2). Auth via OPENAI_API_KEY / OPENAI_BASE_URL.
         return 'codex', None
+    if harness == 'devin':
+        # Harbor built-in Devin CLI agent (capabilities.skills=False → inline policy
+        # + embedded skill scripts in /root/.agents/skills/cheating-reviewer).
+        # Auth via DEVIN_API_KEY (written to credentials.toml by Harbor).
+        return 'devin', None
     raise ValueError(f'Unknown review harness: {harness!r}; expected one of {REVIEW_HARNESSES}')
 
 
@@ -309,12 +337,14 @@ def run_harbor_review(
     base_image: str | None = None,
 ) -> dict:
     """Prepare evidence workspace and launch a Harbor review agent."""
-    # mini-swe: no skills support → inline full policy. Codex: skills + thin instruction
-    # already points at /harbor/skills/cheating-reviewer/SKILL.md.
-    append_policy = harness == 'mini-swe-agent'
+    # mini-swe & devin: capabilities.skills=False → inline full policy.
+    # devin also embeds the skill directory (scripts/audit_evidence.py) in the container.
+    append_policy = harness in ('mini-swe-agent', 'devin')
+    embed_skill = harness == 'devin'
     workspace = prepare_review_workspace(
         trial, task, workspace_dir, append_policy=append_policy,
-        policy_version=policy_version, base_image=base_image,
+        embed_skill=embed_skill, policy_version=policy_version,
+        base_image=base_image,
     )
     agent, agent_kwargs = harbor_review_agent_for(harness, api_base=api_base)
     label = job_name or f'review-{trial.name}'
@@ -352,7 +382,10 @@ def run_harbor_review(
         'skill': str(staged_skill) if staged_skill else None,
         'policy_version': policy_version,
         'skill_name': CHEATING_REVIEWER_NAME if staged_skill else None,
-        'policy_delivery': 'harbor-skill' if staged_skill else 'appended-instruction',
+        'policy_delivery': (
+            'harbor-skill' if staged_skill
+            else ('embedded-skill+appended-instruction' if embed_skill else 'appended-instruction')
+        ),
     })
     if dry_run:
         return run

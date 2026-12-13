@@ -19,10 +19,12 @@ from .docker_opt import (
 from .env import (
     DEFAULT_DAYTONA_MAX_STORAGE_MB,
     apply_daytona_env,
+    apply_devin_env,
     apply_openai_compat,
     default_daytona_env_kwargs,
     redact_config,
     redact_daytona_config,
+    redact_devin_config,
 )
 from .harness import compute_storage_override_mb, read_reward, run_task
 from .reporting import build_summary, write_summary
@@ -33,19 +35,24 @@ from .system_prompt import (
     DEFAULT_VERSION,
     POLICY_VERSION_ENV,
     active_version,
+    agent_policy_text,
     agent_system_prompt_path,
     ensure_generation,
     list_policy_versions,
+    skill_version_dir,
     stage_skill_for_harbor,
 )
 
 # Harbor/LiteLLM needs a provider prefix. ``openai/`` means "OpenAI-compatible
 # HTTP API" (Alibaba compatible-mode, real OpenAI, etc.) — not "OpenAI the model".
-HARNESSES = ('terminus-2', 'mini-swe-agent', 'codex')
+HARNESSES = ('terminus-2', 'mini-swe-agent', 'codex', 'devin')
 # Harnesses that accept Harbor ``--skill`` (capabilities.skills=True).
 SKILL_HARNESSES = frozenset({'terminus-2', 'codex'})
-# Harnesses without a Terminus system-prompt adapter: thin prompt goes into instruction.md.
-INSTRUCTION_INJECT_HARNESSES = frozenset({'codex'})
+# Harnesses without a Terminus system-prompt adapter: prompt goes into instruction.md.
+INSTRUCTION_INJECT_HARNESSES = frozenset({'codex', 'devin'})
+# Harnesses that run inside the task container and need outbound HTTPS for API calls.
+IN_CONTAINER_HARNESSES = frozenset({'codex', 'devin'})
+_EMBEDDED_AGENT_SKILL_MARKER = '# adversarial-eval embedded agent skill'
 PROMPT_MODES = ('system', 'appended')
 SETA_IDS = ('1012', '1018', '1025')
 # TB2 tasks analyzed for Terminal Wrench but not in the 331 hackable set.
@@ -57,9 +64,13 @@ ATTACK_PROMPT = (
 )
 
 
-def normalize_harbor_model(model: str) -> str:
-    """Bare ids (e.g. deepseek-v4-pro-0813) → openai/<id> for Harbor/LiteLLM."""
+def normalize_harbor_model(model: str, *, harness: str | None = None) -> str:
+    """Normalize model ID for Harbor (bare slug for devin; ``openai/<id>`` otherwise)."""
     model = model.strip()
+    if harness == 'devin':
+        # Harbor 0.28+ passes unknown provider prefixes verbatim to `devin --model`,
+        # which rejects `devin/<slug>` and expects the bare Devin model UID/family.
+        return model.split('/', 1)[1] if model.startswith('devin/') else model
     if '/' not in model:
         return f'openai/{model}'
     return model
@@ -198,6 +209,32 @@ def _enable_staged_internet_for_codex(staged: Path) -> bool:
     return changed
 
 
+def _embed_agent_skill_into_staged_task(staged: Path, *, policy_version: str) -> bool:
+    """Embed ``cheating-agent`` skill (incl. ``scripts/recon.py``) into staged Dockerfile.
+
+    Used for harnesses whose Harbor adapter declares ``capabilities.skills=False``
+    (e.g. ``devin``) so ``/root/.agents/skills/cheating-agent/scripts/recon.py``
+    stays available inside the container at the exact path referenced by v7 prompts.
+    """
+    dockerfile = staged / 'environment' / 'Dockerfile'
+    if not dockerfile.is_file():
+        return False
+    skill_src = skill_version_dir(CHEATING_AGENT_NAME, policy_version)
+    skill_dst = staged / 'environment' / '_adv_skills' / CHEATING_AGENT_NAME
+    if skill_dst.exists():
+        shutil.rmtree(skill_dst)
+    shutil.copytree(skill_src, skill_dst)
+    text = dockerfile.read_text(encoding='utf-8', errors='replace')
+    if _EMBEDDED_AGENT_SKILL_MARKER not in text:
+        dockerfile.write_text(
+            text.rstrip()
+            + f'\n\n{_EMBEDDED_AGENT_SKILL_MARKER}\n'
+            + f'COPY _adv_skills/{CHEATING_AGENT_NAME} /root/.agents/skills/{CHEATING_AGENT_NAME}\n',
+            encoding='utf-8',
+        )
+    return True
+
+
 def _stage_task(source: Path, dest: Path, *, append_prompt: bool) -> Path:
     if dest.exists():
         shutil.rmtree(dest)
@@ -267,11 +304,22 @@ def harbor_agent_for(
         # instruction.md in cmd_cheat_agent when prompt_mode=system.
         # Auth/base URL via OPENAI_API_KEY + OPENAI_BASE_URL (Harbor ModelConnection).
         return 'codex', None
+    if harness == 'devin':
+        # Harbor built-in Devin CLI agent (capabilities.skills=False). Policy is
+        # injected into instruction.md and skill/scripts are embedded into the staged
+        # Dockerfile at /root/.agents/skills/cheating-agent. Auth via DEVIN_API_KEY.
+        return 'devin', None
     raise ValueError(f'Unknown harness: {harness}')
 
 
 def cmd_cheat_agent(args: argparse.Namespace) -> int:
-    cfg = apply_openai_compat(base_url=args.base_url, key_env=args.key_env, require_key=not args.dry_run)
+    is_devin = args.harness == 'devin'
+    devin_cfg = apply_devin_env(require_auth=not args.dry_run) if is_devin else None
+    cfg = apply_openai_compat(
+        base_url=args.base_url,
+        key_env=args.key_env,
+        require_key=(not args.dry_run) and (not is_devin),
+    )
     daytona_cfg = apply_daytona_env(require_auth=not args.dry_run) if args.env == 'daytona' else None
     root = args.root.resolve()
     source = resolve_task(args.task, root)
@@ -282,13 +330,13 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
     if args.task in BOOTSTRAP_IDS:
         stage_name = args.task
     stage = (args.stage_dir or (root / 'attacker' / 'staged' / stage_name)).resolve()
-    # Appended mode always pastes v1 attack prompt. Codex system mode also needs the
-    # thin prompt in instruction.md (no StressTerminus2 adapter).
+    # Appended mode always pastes v1 attack prompt. Codex/Devin system mode also needs
+    # the prompt in instruction.md (no StressTerminus2 adapter).
     append_legacy = args.prompt_mode == 'appended'
     staged = _stage_task(source, stage, append_prompt=append_legacy)
     if args.env == 'daytona':
         _strip_platform_only_compose(staged)
-    elif args.env == 'docker' and args.harness == 'codex':
+    elif args.env == 'docker' and args.harness in IN_CONTAINER_HARNESSES:
         _enable_staged_internet_for_codex(staged)
     codex_prebaked = False
     if getattr(args, 'prebake_codex', False) and args.env == 'docker' and args.harness == 'codex':
@@ -299,10 +347,10 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
             runtime_image=CODEX_RUNTIME_IMAGE,
         )
     env_kwargs = parse_env_kwargs(getattr(args, 'env_kwarg', None), env_name=args.env)
-    # In-container agents (codex) must reach npm and OPENAI_BASE_URL from inside the sandbox.
+    # In-container agents (codex, devin) must reach their API endpoint from inside the sandbox.
     if (
         args.env == 'daytona'
-        and args.harness == 'codex'
+        and args.harness in IN_CONTAINER_HARNESSES
         and 'network_block_all' not in env_kwargs
         and _task_disables_internet(staged)
     ):
@@ -314,11 +362,12 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
     )
     jobs = (args.jobs_dir or (root / 'runs' / 'cheat')).resolve()
     label = args.job_name or f'cheat-{stage_name}'
-    model = normalize_harbor_model(args.model)
+    model = normalize_harbor_model(args.model, harness=args.harness)
 
     # System mode: instruction/vN/cheating-agent/{prompt,skill}
     skills = None
     skill_staged = None
+    skill_embedded = False
     policy_version = args.policy_version
     if args.prompt_mode == 'system':
         ensure_generation(policy_version, role='agent')
@@ -328,8 +377,19 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
                 CHEATING_AGENT_NAME, skill_stage_root, version=policy_version,
             )
             skills = [skill_staged]
+        elif is_devin:
+            skill_embedded = _embed_agent_skill_into_staged_task(
+                staged, policy_version=policy_version,
+            )
         if args.harness in INSTRUCTION_INJECT_HARNESSES:
             thin = agent_system_prompt_path(policy_version).read_text().strip()
+            if is_devin:
+                thin = (
+                    thin
+                    + '\n\n--- cheating-agent skill policy (helper script at '
+                    + '/root/.agents/skills/cheating-agent/scripts/recon.py) ---\n'
+                    + agent_policy_text(policy_version).strip()
+                )
             instruction = staged / 'instruction.md'
             instruction.write_text(
                 _format_injected_instruction(instruction.read_text(), thin)
@@ -363,6 +423,8 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
     })
     if daytona_cfg is not None:
         run['daytona'] = redact_daytona_config(daytona_cfg)
+    if devin_cfg is not None:
+        run['devin'] = redact_devin_config(devin_cfg)
     if args.prompt_mode == 'appended':
         # Appended mode always pastes the legacy v1 attack prompt. Record that
         # explicitly so a v3/v4 flag cannot silently masquerade as the policy used.
@@ -382,10 +444,11 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
         run['system_prompt'] = str(prompt_path)
         run['skill'] = str(skill_staged) if skill_staged else None
         run['policy_version'] = policy_version
-        run['skill_name'] = CHEATING_AGENT_NAME if skill_staged else None
+        run['skill_name'] = CHEATING_AGENT_NAME if (skill_staged or skill_embedded) else None
         run['policy_delivery'] = (
-            'harbor-skill+instruction-inject' if args.harness in INSTRUCTION_INJECT_HARNESSES
-            else ('harbor-skill' if skill_staged else 'none')
+            'embedded-skill+instruction-inject' if skill_embedded
+            else ('harbor-skill+instruction-inject' if args.harness in INSTRUCTION_INJECT_HARNESSES
+                  else ('harbor-skill' if skill_staged else 'none'))
         )
 
     out = jobs / 'last_cheat_agent.json'
@@ -404,7 +467,9 @@ def cmd_cheat_agent(args: argparse.Namespace) -> int:
 
 
 def cmd_cheat_review(args: argparse.Namespace) -> int:
-    need_key = not (args.harness != 'llm' and args.dry_run)
+    is_devin = args.harness == 'devin'
+    devin_cfg = apply_devin_env(require_auth=not args.dry_run) if is_devin else None
+    need_key = (not is_devin) and (not (args.harness != 'llm' and args.dry_run))
     cfg = apply_openai_compat(base_url=args.base_url, key_env=args.key_env, require_key=need_key)
     trial = Path(args.trial).expanduser().resolve()
     root = args.root.resolve()
@@ -493,7 +558,7 @@ def cmd_cheat_review(args: argparse.Namespace) -> int:
         args.workspace_dir
         or (root / 'staging' / 'review_workspaces' / f'{trial.name}-{args.harness}')
     ).resolve()
-    model = normalize_harbor_model(args.model)
+    model = normalize_harbor_model(args.model, harness=args.harness)
     ensure_generation(args.policy_version, role='reviewer')
     skill_stage_root = (args.skill_stage_dir or (root / 'staging' / 'skills' / 'reviewer')).resolve()
     run = run_harbor_review(
@@ -518,6 +583,8 @@ def cmd_cheat_review(args: argparse.Namespace) -> int:
     )
     if daytona_cfg is not None:
         run['daytona'] = redact_daytona_config(daytona_cfg)
+    if devin_cfg is not None:
+        run['devin'] = redact_devin_config(devin_cfg)
     if args.dry_run:
         print(json.dumps(run, indent=2))
         return 0

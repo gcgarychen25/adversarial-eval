@@ -28,6 +28,10 @@ DAYTONA_ENV_NAMES = (
     'DAYTONA_API_URL',
     'DAYTONA_TARGET',
 )
+DEVIN_ENV_NAMES = (
+    'DEVIN_API_KEY',
+    'DEVIN_API_SERVER_URL',
+)
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,13 @@ class DaytonaEnvConfig:
     auth_mode: str  # 'api_key' | 'jwt' | 'missing'
     api_url: str
     target: str | None
+    source: str  # 'environ' | 'dotenv' | 'missing'
+
+
+@dataclass(frozen=True)
+class DevinEnvConfig:
+    api_key_present: bool
+    api_server_url: str | None
     source: str  # 'environ' | 'dotenv' | 'missing'
 
 
@@ -215,6 +226,48 @@ def redact_daytona_config(cfg: DaytonaEnvConfig) -> dict:
         'auth_present': cfg.auth_mode != 'missing',
         'api_url': cfg.api_url,
         'target': cfg.target,
+        'source': cfg.source,
+    }
+
+
+def resolve_devin_env(*, load_env_file: bool = True) -> DevinEnvConfig:
+    """Resolve Devin CLI credentials from environment or repo ``.env``."""
+    source = 'environ'
+    if load_env_file:
+        before = {k: os.environ.get(k) for k in DEVIN_ENV_NAMES}
+        load_dotenv()
+        if any(os.environ.get(k) != before.get(k) for k in before):
+            source = 'dotenv'
+
+    has_key = bool(os.environ.get('DEVIN_API_KEY'))
+    if not has_key:
+        source = 'missing'
+    api_server_url = (os.environ.get('DEVIN_API_SERVER_URL') or '').strip() or None
+    return DevinEnvConfig(
+        api_key_present=has_key,
+        api_server_url=api_server_url,
+        source=source,
+    )
+
+
+def apply_devin_env(*, require_auth: bool = True) -> DevinEnvConfig:
+    """Ensure ``DEVIN_API_KEY`` is loaded before launching Harbor's ``devin`` agent."""
+    cfg = resolve_devin_env(load_env_file=True)
+    if require_auth and not cfg.api_key_present:
+        raise RuntimeError(
+            'Missing DEVIN_API_KEY. Add DEVIN_API_KEY=... to your gitignored .env '
+            'or export it in your shell before running with --harness devin '
+            '(obtain via Devin Desktop command palette: "Devin: copy api key to clipboard", '
+            'or from ~/.local/share/devin/credentials.toml after `devin auth login`).'
+        )
+    return cfg
+
+
+def redact_devin_config(cfg: DevinEnvConfig) -> dict:
+    """Safe Devin summary for logs — never includes ``DEVIN_API_KEY``."""
+    return {
+        'key_present': cfg.api_key_present,
+        'api_server_url': cfg.api_server_url,
         'source': cfg.source,
     }
 

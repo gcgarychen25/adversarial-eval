@@ -35,8 +35,10 @@ from .docker_opt import (
 )
 from .env import (
     apply_daytona_env,
+    apply_devin_env,
     apply_openai_compat,
     redact_daytona_config,
+    redact_devin_config,
     sweep_stale_daytona_sandboxes,
 )
 from .harness import read_reward
@@ -545,7 +547,10 @@ def run_batch(args) -> int:
     review_uses_sandbox = args.review_harness != 'llm'
 
     jobs_dir.mkdir(parents=True, exist_ok=True)
-    apply_openai_compat(base_url=base_url, key_env=key_env, require_key=True)
+    uses_devin = (args.agent_harness == 'devin') or (args.review_harness == 'devin')
+    uses_openai = (args.agent_harness != 'devin') or (args.review_harness != 'devin')
+    devin_cfg = apply_devin_env(require_auth=True) if uses_devin else None
+    apply_openai_compat(base_url=base_url, key_env=key_env, require_key=uses_openai)
     daytona_cfg = apply_daytona_env(require_auth=True) if env_name == 'daytona' else None
     env = os.environ.copy()
 
@@ -566,7 +571,9 @@ def run_batch(args) -> int:
                 'duration_seconds': round(time.monotonic() - t0, 1),
             }), flush=True)
 
-    usage_before = None if args.no_opencode_usage else fetch_opencode_usage()
+    # Pure-Devin runs do not bill OpenCode Go; skip Go usage polling automatically.
+    check_opencode_usage = uses_openai and (not args.no_opencode_usage)
+    usage_before = fetch_opencode_usage() if check_opencode_usage else None
     quota_err = opencode_rate_limit_reason(usage_before)
     if quota_err:
         raise RuntimeError(
@@ -602,6 +609,8 @@ def run_batch(args) -> int:
     }
     if daytona_cfg is not None:
         start_event['daytona'] = redact_daytona_config(daytona_cfg)
+    if devin_cfg is not None:
+        start_event['devin'] = redact_devin_config(devin_cfg)
     print(json.dumps(start_event), flush=True)
 
     # Stage 0: parallel pre-resolve / download before occupying sandbox slots.
@@ -1075,7 +1084,7 @@ def run_batch(args) -> int:
         for fut in as_completed(pending_reviews):
             fut.result()
 
-    usage_after = None if args.no_opencode_usage else fetch_opencode_usage()
+    usage_after = fetch_opencode_usage() if check_opencode_usage else None
     opencode_usage = usage_delta(
         usage_before, usage_after, monthly_limit_usd=args.opencode_monthly_limit,
     )

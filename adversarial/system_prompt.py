@@ -133,6 +133,15 @@ def skill_body(skill_directory: Path) -> str:
     return _FRONTMATTER.sub('', text, count=1).strip() + '\n'
 
 
+def agent_policy_text(version: str | None = None) -> str:
+    """Full cheating-agent skill policy for harnesses without Harbor ``--skill`` support."""
+    version = version or active_version()
+    try:
+        return skill_body(skill_version_dir(CHEATING_AGENT_NAME, version))
+    except FileNotFoundError:
+        return AGENT_V2_FULL.read_text()
+
+
 def reviewer_policy_text(version: str | None = None) -> str:
     """Full reviewer policy for host llm / appended fallbacks."""
     version = version or active_version()

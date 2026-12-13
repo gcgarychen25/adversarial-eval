@@ -19,6 +19,12 @@ MODEL_PRICES: dict[str, dict] = {
         'output_per_million': 0.60,
         'go_allowance_factor': 0.60,
     },
+    'deepseek-flash': {
+        'input_per_million': 0.15,
+        'cached_input_per_million': 0.003,
+        'output_per_million': 0.60,
+        'go_allowance_factor': 1.0,
+    },
 }
 
 # Peak windows from the OpenCode/DeepSeek price sheet, UTC weekdays.
@@ -73,14 +79,24 @@ HOURS_PER_MONTH = 730
 
 def normalize_model(model: str | None) -> str:
     model = (model or '').strip()
-    for prefix in ('openai/', 'opencode-go/', 'opencode/'):
+    for prefix in ('openai/', 'opencode-go/', 'opencode/', 'devin/'):
         if model.startswith(prefix):
             return model[len(prefix):]
     return model
 
 
 def model_pricing(model: str | None) -> dict | None:
-    return MODEL_PRICES.get(normalize_model(model))
+    norm = normalize_model(model)
+    if norm in MODEL_PRICES:
+        return MODEL_PRICES[norm]
+    if norm.startswith('deepseek-v4-1-flash'):
+        return {
+            'input_per_million': 0.30,
+            'cached_input_per_million': 0.01,
+            'output_per_million': 1.20,
+            'go_allowance_factor': 1.0,
+        }
+    return None
 
 
 def is_peak(value: datetime) -> bool:
@@ -192,7 +208,7 @@ def read_usage(trial: Path) -> dict:
             'output_tokens': output_tokens,
             'total_tokens': input_tokens + output_tokens,
             'steps': final.get('total_steps'),
-            'harbor_cost_usd': None,
+            'harbor_cost_usd': final.get('total_cost_usd'),
         }
 
     return {

@@ -409,6 +409,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         batch_cmd.extend(['--vm-hourly-rate', str(args.vm_hourly_rate)])
     if args.no_resume:
         batch_cmd.append('--no-resume')
+    if getattr(args, 'no_opencode_usage', False):
+        batch_cmd.append('--no-opencode-usage')
 
     cmd_str = ' '.join(shlex.quote(c) for c in batch_cmd)
     launch = (
@@ -494,7 +496,14 @@ def cmd_start(args: argparse.Namespace) -> int:
     if ip:
         state['ip'] = ip
         _save_state(args.name, state)
-    _log(f"[{state['name']}] Running at {state['ip']}.")
+    # Wait for sshd + dockerd after VM boot so immediate `run` never hits a boot race.
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        res = _ssh(state, 'docker info >/dev/null 2>&1 && echo DOCKER_READY', check=False, capture=True, timeout=15)
+        if res.returncode == 0 and 'DOCKER_READY' in (res.stdout or ''):
+            break
+        time.sleep(3)
+    _log(f"[{state['name']}] Running at {state['ip']} (dockerd ready).")
     return 0
 
 
@@ -546,6 +555,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--keep-storage', default='12GB')
     p.add_argument('--vm-hourly-rate', type=float, default=0.0)
     p.add_argument('--no-resume', action='store_true')
+    p.add_argument('--no-opencode-usage', action='store_true')
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser('status', help='Check live tmux/docker/progress status')
