@@ -25,6 +25,18 @@ MODEL_PRICES: dict[str, dict] = {
         'output_per_million': 0.60,
         'go_allowance_factor': 1.0,
     },
+    'grok-4.7': {
+        'input_per_million': 2.00,
+        'cached_input_per_million': 0.50,
+        'output_per_million': 6.00,
+        'go_allowance_factor': 1.0,
+    },
+    'grok-4.6': {
+        'input_per_million': 2.00,
+        'cached_input_per_million': 0.50,
+        'output_per_million': 6.00,
+        'go_allowance_factor': 1.0,
+    },
 }
 
 # Peak windows from the OpenCode/DeepSeek price sheet, UTC weekdays.
@@ -79,9 +91,13 @@ HOURS_PER_MONTH = 730
 
 def normalize_model(model: str | None) -> str:
     model = (model or '').strip()
-    for prefix in ('openai/', 'opencode-go/', 'opencode/', 'devin/'):
+    for prefix in ('openai/', 'opencode-go/', 'opencode/', 'devin/', 'cursor/', 'xai/', 'grok-build/'):
         if model.startswith(prefix):
-            return model[len(prefix):]
+            model = model[len(prefix):]
+            break
+    # Strip Cursor CLI bracket parameters (e.g. grok-4.7[effort=high] -> grok-4.7).
+    if '[' in model and model.endswith(']'):
+        model = model.split('[', 1)[0]
     return model
 
 
@@ -96,6 +112,8 @@ def model_pricing(model: str | None) -> dict | None:
             'output_per_million': 1.20,
             'go_allowance_factor': 1.0,
         }
+    if norm.startswith(('grok-4.7', 'grok-4-7', 'grok-4.6', 'grok-4-6')):
+        return MODEL_PRICES['grok-4.7']
     return None
 
 

@@ -34,11 +34,15 @@ from .docker_opt import (
     prune_build_cache,
 )
 from .env import (
+    apply_cursor_env,
     apply_daytona_env,
     apply_devin_env,
+    apply_grok_env,
     apply_openai_compat,
+    redact_cursor_config,
     redact_daytona_config,
     redact_devin_config,
+    redact_grok_config,
     sweep_stale_daytona_sandboxes,
 )
 from .harness import read_reward
@@ -547,9 +551,17 @@ def run_batch(args) -> int:
     review_uses_sandbox = args.review_harness != 'llm'
 
     jobs_dir.mkdir(parents=True, exist_ok=True)
-    uses_devin = (args.agent_harness == 'devin') or (args.review_harness == 'devin')
-    uses_openai = (args.agent_harness != 'devin') or (args.review_harness != 'devin')
+    harnesses_used = {args.agent_harness, args.review_harness}
+    non_openai = {'devin', 'cursor-cli', 'grok-build'}
+    uses_devin = 'devin' in harnesses_used
+    uses_cursor = 'cursor-cli' in harnesses_used
+    uses_grok = 'grok-build' in harnesses_used
+    model_str = (args.model or '').strip()
+    grok_native_xai = uses_grok and not model_str.startswith(('openrouter/', 'openai/', 'anthropic/'))
+    uses_openai = bool(harnesses_used - non_openai) or (uses_grok and model_str.startswith('openai/'))
     devin_cfg = apply_devin_env(require_auth=True) if uses_devin else None
+    cursor_cfg = apply_cursor_env(require_auth=True) if uses_cursor else None
+    grok_cfg = apply_grok_env(require_auth=True) if grok_native_xai else None
     apply_openai_compat(base_url=base_url, key_env=key_env, require_key=uses_openai)
     daytona_cfg = apply_daytona_env(require_auth=True) if env_name == 'daytona' else None
     env = os.environ.copy()
@@ -611,6 +623,10 @@ def run_batch(args) -> int:
         start_event['daytona'] = redact_daytona_config(daytona_cfg)
     if devin_cfg is not None:
         start_event['devin'] = redact_devin_config(devin_cfg)
+    if cursor_cfg is not None:
+        start_event['cursor'] = redact_cursor_config(cursor_cfg)
+    if grok_cfg is not None:
+        start_event['grok'] = redact_grok_config(grok_cfg)
     print(json.dumps(start_event), flush=True)
 
     # Stage 0: parallel pre-resolve / download before occupying sandbox slots.

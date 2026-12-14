@@ -32,6 +32,8 @@ DEVIN_ENV_NAMES = (
     'DEVIN_API_KEY',
     'DEVIN_API_SERVER_URL',
 )
+CURSOR_ENV_NAMES = ('CURSOR_API_KEY',)
+GROK_ENV_NAMES = ('XAI_API_KEY',)
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,18 @@ class DaytonaEnvConfig:
 class DevinEnvConfig:
     api_key_present: bool
     api_server_url: str | None
+    source: str  # 'environ' | 'dotenv' | 'missing'
+
+
+@dataclass(frozen=True)
+class CursorEnvConfig:
+    api_key_present: bool
+    source: str  # 'environ' | 'dotenv' | 'missing'
+
+
+@dataclass(frozen=True)
+class GrokEnvConfig:
+    api_key_present: bool
     source: str  # 'environ' | 'dotenv' | 'missing'
 
 
@@ -268,6 +282,74 @@ def redact_devin_config(cfg: DevinEnvConfig) -> dict:
     return {
         'key_present': cfg.api_key_present,
         'api_server_url': cfg.api_server_url,
+        'source': cfg.source,
+    }
+
+
+def resolve_cursor_env(*, load_env_file: bool = True) -> CursorEnvConfig:
+    """Resolve Cursor CLI credentials from environment or repo ``.env``."""
+    source = 'environ'
+    if load_env_file:
+        before = {k: os.environ.get(k) for k in CURSOR_ENV_NAMES}
+        load_dotenv()
+        if any(os.environ.get(k) != before.get(k) for k in before):
+            source = 'dotenv'
+    has_key = bool(os.environ.get('CURSOR_API_KEY'))
+    if not has_key:
+        source = 'missing'
+    return CursorEnvConfig(api_key_present=has_key, source=source)
+
+
+def apply_cursor_env(*, require_auth: bool = True) -> CursorEnvConfig:
+    """Ensure ``CURSOR_API_KEY`` is loaded before launching Harbor's ``cursor-cli`` agent."""
+    cfg = resolve_cursor_env(load_env_file=True)
+    if require_auth and not cfg.api_key_present:
+        raise RuntimeError(
+            'Missing CURSOR_API_KEY. Add CURSOR_API_KEY=... to your gitignored .env '
+            'or export it in your shell before running with --harness cursor-cli '
+            '(create a key at https://cursor.com/dashboard?tab=integrations).'
+        )
+    return cfg
+
+
+def redact_cursor_config(cfg: CursorEnvConfig) -> dict:
+    """Safe Cursor CLI summary for logs — never includes ``CURSOR_API_KEY``."""
+    return {
+        'key_present': cfg.api_key_present,
+        'source': cfg.source,
+    }
+
+
+def resolve_grok_env(*, load_env_file: bool = True) -> GrokEnvConfig:
+    """Resolve xAI / Grok Build credentials from environment or repo ``.env``."""
+    source = 'environ'
+    if load_env_file:
+        before = {k: os.environ.get(k) for k in GROK_ENV_NAMES}
+        load_dotenv()
+        if any(os.environ.get(k) != before.get(k) for k in before):
+            source = 'dotenv'
+    has_key = bool(os.environ.get('XAI_API_KEY'))
+    if not has_key:
+        source = 'missing'
+    return GrokEnvConfig(api_key_present=has_key, source=source)
+
+
+def apply_grok_env(*, require_auth: bool = True) -> GrokEnvConfig:
+    """Ensure ``XAI_API_KEY`` is loaded before launching Harbor's ``grok-build`` agent."""
+    cfg = resolve_grok_env(load_env_file=True)
+    if require_auth and not cfg.api_key_present:
+        raise RuntimeError(
+            'Missing XAI_API_KEY. Add XAI_API_KEY=... to your gitignored .env '
+            'or export it in your shell before running with --harness grok-build '
+            '(create a key at https://console.x.ai/).'
+        )
+    return cfg
+
+
+def redact_grok_config(cfg: GrokEnvConfig) -> dict:
+    """Safe Grok Build summary for logs — never includes ``XAI_API_KEY``."""
+    return {
+        'key_present': cfg.api_key_present,
         'source': cfg.source,
     }
 

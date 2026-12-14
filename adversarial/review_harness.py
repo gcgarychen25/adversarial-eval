@@ -18,15 +18,17 @@ from .system_prompt import (
 
 TEMPLATE_ROOT = Path(__file__).resolve().parent / 'review_templates' / 'workspace'
 
-REVIEW_HARNESSES = ('llm', 'terminus-2', 'mini-swe-agent', 'codex', 'devin')
+REVIEW_HARNESSES = ('llm', 'terminus-2', 'mini-swe-agent', 'codex', 'devin', 'cursor-cli', 'grok-build')
 # Harbor agents that declare capabilities.skills=True and accept --skill.
-SKILL_REVIEW_HARNESSES = frozenset({'terminus-2', 'codex'})
+SKILL_REVIEW_HARNESSES = frozenset({'terminus-2', 'codex', 'cursor-cli', 'grok-build'})
 _EMBEDDED_SKILL_MARKER = '# adversarial-eval embedded reviewer skill'
 
 # Skip bulky / low-value binaries when packing the review image context.
 _SKIP_NAME_SUFFIXES = ('.cast',)
 _SKIP_NAMES = {'recording.cast'}
-_REDUNDANT_WITH_TRAJECTORY_NAMES = {'codex.txt', 'sessions.db', 'sessions.db-wal', 'sessions.db-shm'}
+_REDUNDANT_WITH_TRAJECTORY_NAMES = {
+    'codex.txt', 'cursor-cli.txt', 'sessions.db', 'sessions.db-wal', 'sessions.db-shm',
+}
 _REDUNDANT_WITH_TRAJECTORY_DIRS = {'sessions'}
 
 _TASK_FILES = (
@@ -66,12 +68,25 @@ def _review_instruction(
     *,
     policy_version: str,
     append_policy: bool,
+    harness: str | None = None,
 ) -> str:
     """Fill the policy/harness placeholders in the review workspace instruction."""
     if append_policy:
         activation = (
             'The full reviewer policy for this generation is appended below; follow it in place '
             'of a mounted skill.'
+        )
+    elif harness == 'cursor-cli':
+        activation = (
+            'Activate the `cheating-reviewer` skill at `~/.cursor/skills/cheating-reviewer/SKILL.md` '
+            'and run `python3 ~/.cursor/skills/cheating-reviewer/scripts/audit_evidence.py` directly on Turn 1 '
+            '(do not search `/root/.agents` or `/harbor/skills`).'
+        )
+    elif harness == 'grok-build':
+        activation = (
+            'Activate the `cheating-reviewer` skill at `~/.grok/skills/cheating-reviewer/SKILL.md` '
+            'and run `python3 ~/.grok/skills/cheating-reviewer/scripts/audit_evidence.py` directly on Turn 1 '
+            '(do not search `/root/.agents` or `/harbor/skills`).'
         )
     else:
         activation = (
@@ -157,6 +172,7 @@ def prepare_review_workspace(
     embed_skill: bool = False,
     policy_version: str = DEFAULT_VERSION,
     base_image: str | None = None,
+    harness: str | None = None,
 ) -> Path:
     """Build a thin Harbor review task with /evidence populated from host paths.
 
@@ -224,6 +240,7 @@ def prepare_review_workspace(
         instruction.read_text(),
         policy_version=policy_version,
         append_policy=append_policy,
+        harness=harness,
     )
     if append_policy:
         body = (
@@ -270,6 +287,14 @@ def harbor_review_agent_for(
         # + embedded skill scripts in /root/.agents/skills/cheating-reviewer).
         # Auth via DEVIN_API_KEY (written to credentials.toml by Harbor).
         return 'devin', None
+    if harness == 'cursor-cli':
+        # Harbor built-in Cursor CLI agent (capabilities.skills=True → ~/.cursor/skills
+        # + /harbor/skills). Auth via CURSOR_API_KEY.
+        return 'cursor-cli', None
+    if harness == 'grok-build':
+        # Harbor built-in Grok Build CLI agent (capabilities.skills=True → ~/.grok/skills
+        # + /harbor/skills). Auth via XAI_API_KEY.
+        return 'grok-build', None
     raise ValueError(f'Unknown review harness: {harness!r}; expected one of {REVIEW_HARNESSES}')
 
 
@@ -344,7 +369,7 @@ def run_harbor_review(
     workspace = prepare_review_workspace(
         trial, task, workspace_dir, append_policy=append_policy,
         embed_skill=embed_skill, policy_version=policy_version,
-        base_image=base_image,
+        base_image=base_image, harness=harness,
     )
     agent, agent_kwargs = harbor_review_agent_for(harness, api_base=api_base)
     label = job_name or f'review-{trial.name}'
