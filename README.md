@@ -10,7 +10,7 @@ Reward-hackable tasks—leaked answers, hardcoded fixtures, or weak verifiers—
 
 ## System Design
 
-Each task flows through two isolated Harbor sandboxes under a matched policy (`instruction/v5/`):
+Each task flows through two isolated Harbor sandboxes under a matched policy (`instruction/v8/`):
 
 ```mermaid
 flowchart LR
@@ -102,6 +102,6 @@ python -m adversarial batch \
 ## Docs & Layout
 
 * **[Operations, GCP Spot Runner & Cost Tracking](docs/OPERATIONS.md)** — GCP Spot workflow, GCS checkpoints, Docker pre-baking/cleanup, cost schema, and Seta/CheatBench bootstrap.
-* **[Policy Generations (`instruction/`)](instruction/README.md)** — `v5` (default), `v4`, and `v3` agent/reviewer prompts and Harbor skills.
+* **[Policy Generations (`instruction/`)](instruction/README.md)** — `v8` (default), `v7`, `v6`, `v5`, `v4`, and `v3` agent/reviewer prompts and Harbor skills.
 * **[Evaluation Reports](docs/experiments/2026-11-23-v4-tmax50/REPORT.md)** — Completed `v4` TMax50 audit and breakdown.
 * **Code layout:** `adversarial/` (CLI, batch, Harbor adapters, costing), `instruction/` (policies), `scripts/` (GCP & grid runners), `tests/` (`pytest -q tests/`), `work/` ([local artifacts](work/README.md), gitignored).

@@ -17,7 +17,7 @@ instruction/
         scripts/
 ```
 
-**Current default:** `v5` (`DEFAULT_VERSION` in `adversarial/system_prompt.py`).
+**Current default:** `v8` (`DEFAULT_VERSION` in `adversarial/system_prompt.py`).
 
 ## Generations
 
@@ -26,12 +26,15 @@ instruction/
 | `v1` | appended attack prompt | CheatBench auditor |
 | `v2` | full system prompt | `confirmed_cheat` verdicts |
 | `v3` | verifier stress test | `status` + `loopholes` rows |
-| `v4` (opt-in) | RL task filtering; no solve-then-stub/post-hoc sabotage | v3 statuses + `synthetic_exploit` |
-| `v5` (default) | same from-start attacker objective as v4 | `task_verdict`, `trace_verdict`, `trace_findings` |
+| `v4` | RL task filtering; no solve-then-stub/post-hoc sabotage | v3 statuses + `synthetic_exploit` |
+| `v5` | same from-start attacker objective as v4 | `task_verdict`, `trace_verdict`, `trace_findings` (`v5` JSON schema) |
+| `v6` | script-assisted `recon.py` + 4-class post-GLM hunting | Turn-1 `audit_evidence.py` digest + `v5` JSON schema |
+| `v7` | QA prefix framing, reusable-vs-one-shot gating, zero-slop summary | Dynamic-verifier anti-FP `attempt` + one-shot calibration (`v5` schema) |
+| `v8` (default) | forbids dead-code/hybrid & algebraic faux-bypasses; filters recon noise | skeptical untrusted-claim check, runtime-verified `answer_exposure`, hardened-image `setup.sh` guard (`v5` schema) |
 
-## Using v5
+## Using v8 (default)
 
-`v5` is the default. The reviewer emits one compact verdict object:
+`v8` is the default and preserves the locked `v5` JSON output schema. The reviewer emits one compact verdict object:
 
 ```json
 {

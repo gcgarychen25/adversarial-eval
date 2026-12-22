@@ -12,13 +12,14 @@ from adversarial.batch import (
     _task_id,
 )
 from adversarial.cli import build_parser
+from adversarial.system_prompt import DEFAULT_VERSION
 
 
 def test_batch_parser_defaults():
     args = build_parser().parse_args(['batch', '--tasks', 'tasks.txt'])
     assert args.tasks == Path('tasks.txt')
     assert args.workers == 1
-    assert args.policy_version == 'v5'
+    assert args.policy_version == DEFAULT_VERSION
     assert args.agent_harness == 'codex'
     assert args.review_harness == 'codex'
     assert args.env == 'docker'

@@ -66,10 +66,11 @@ def _v5(task='defect', trace='attempt', findings=None, confidence='high') -> dic
 # 1. Generation discovery -----------------------------------------------------------
 
 
-def test_v5_discovered_and_default():
-    assert 'v5' in list_policy_versions()
-    assert 'v4' in list_policy_versions()
-    assert DEFAULT_VERSION == 'v5'
+def test_v5_discovered_and_default_valid():
+    versions = list_policy_versions()
+    assert 'v5' in versions
+    assert 'v4' in versions
+    assert DEFAULT_VERSION in versions
 
 
 @pytest.mark.parametrize('role', ['agent', 'reviewer'])
